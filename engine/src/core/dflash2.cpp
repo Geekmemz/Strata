@@ -1073,10 +1073,10 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         if (has_eagle_proj_ && fn_save_ != nullptr)
             cudaMemcpyAsync(fn_save_, fn_, (size_t) B * (size_t) N_ * sizeof(float), cudaMemcpyDeviceToDevice, cs);
         native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);   // rows 1..7, the head's format
-        // Opt-in STRATA_DF2_KV_FUSE=1: layer L_-1's df2_conv_rms_quant already planar-quantized rows 0..7 of fn_
-        // into xqp_/xdp_ bit-identically; reuse rows 1..ndraft_ at +N_ / +(N_/32) when xdp_ has >= 9 rows capacity.
+        // Layer L_-1's df2_conv_rms_quant already planar-quantized rows 0..7 of fn_ into xqp_/xdp_ bit-identically;
+        // unconditionally reuse rows 1..ndraft_ at +N_ / +(N_/32) when xdp_ has >= 9 rows capacity (0-ULP, 0 B VRAM).
         const size_t block_width_q = std::max({(size_t) N_, (size_t) NH_ * (size_t) HD_, (size_t) I_});
-        const bool reuse_fn_q = kv_fuse_ && !skip_part("small") &&
+        const bool reuse_fn_q = !skip_part("small") &&
                                 ((size_t) (kRows + 1) * (size_t) (N_ / 32) <= (size_t) kRows * (block_width_q / 32) + 64);
         const uint8_t* sel_xq = reuse_fn_q ? (xqp_ + N_) : xqp_;
         const float* sel_xd = reuse_fn_q ? (xdp_ + N_ / 32) : xdp_;
