@@ -17995,6 +17995,7 @@ int main(int argc, char** argv) {
             std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
 #ifdef STRATA_RTX30_CUDA
         if (!all_experts_resident && o.pcie_frac_auto && !pcie_given &&
+            o.pcie_probe_gbps >= 20.0 &&
             strata::core::rtx30_q4_feature_fast("STRATA_RTX30_Q4_SPILL_PCIE_FLOOR", true) &&
             !strata::core::rtx30_q4_resident_card()) {
             const char* af_e = std::getenv("STRATA_ADAPT_FETCH");
@@ -18188,12 +18189,12 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
                                      "(--pcie-frac 0: no plan/PCIe flag waits)\n");
         }
-        if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
+        if (adapt_fetch() > 0 && !g_deterministic) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
                             : o.pcie_mode == "dma" || o.pcie_mode == "direct" ? "--pcie-mode dma / direct"
                             : drive.d.plan == nullptr ? "no GPU plan"
                             : drive.d.pcie_num <= 0 ? "no PCIe share"
-                            : src.complement_ready() ? "the resident RAM mode" : nullptr;
+                            : (src.complement_ready() && src.resident_lent_slots() <= 0) ? "the resident RAM mode (no lend-region RAM copies)" : nullptr;
             if (off != nullptr) {
                 if (strata::core::adapt_fetch_is_default())   // the default of a card with 16 GiB or less, not the user's setting
                     std::fprintf(stderr, "strata serve: STRATA_ADAPT_FETCH=2 (the default for this card) is not used in this run (%s)\n", off);
@@ -18472,6 +18473,10 @@ int main(int argc, char** argv) {
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
+            // STRATA_ADAPT_FETCH=2 in resident RAM mode: all non-VRAM experts are pinned in RAM and admitted directly
+            // via the PCIe share; usage was already decayed in snapshot_usage(), so skip redundant blocking swaps.
+            if (drive.d.fetch_admit == 2 && src.complement_ready() && src.resident_lent_slots() > 0 && !remote_opt)
+                return true;
             if (remote_opt && !remote_opt->adapt(usage_snap, host_res, pending, o.adapt_swaps, *srcp)) return false;
 #if defined(STRATA_HAVE_Q4S)
             const auto& elay = strata::kernels::cpu::expert_layout();
@@ -32413,6 +32418,25 @@ int main(int argc, char** argv) {
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
         drive.d.plan = ver.plan_sink();
+        // Wire PcieAuto into CLI generate just like serve: refine pcie_frac from measured CPU pool GB/s vs PCIe link.
+        PcieAuto cli_pcie_auto;
+        const bool cli_all_resident = !host_res.empty() &&
+            std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
+        if (o.pcie_frac_auto && !g_deterministic && !cli_all_resident && !multi_gpu && o.peer_device < 0 && o.pcie_probe_gbps > 0.0) {
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            double avg_blob = 0.0;
+            if (native_pack && g.n_layers > 0) {
+                double sum = 0.0;
+                for (int64_t l = 0; l < g.n_layers; ++l) sum += (double) lay.blob_bytes(l);
+                avg_blob = sum / (double) g.n_layers;
+            }
+            if (avg_blob > 0.0) {
+                cli_pcie_auto.on = true;
+                cli_pcie_auto.link_gbps = o.pcie_probe_gbps;
+                cli_pcie_auto.blob_bytes = avg_blob;
+                cli_pcie_auto.mark(drive.d.ms_run, drive.d.multi_misses);
+            }
+        }
         drive.d.pcie_num = (int) (o.pcie_frac * 256.0 + 0.5);
         if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;
         if (drive.d.pcie_num > 256) drive.d.pcie_num = 256;
@@ -32444,12 +32468,12 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
                                      "(--pcie-frac 0: no plan/PCIe flag waits)\n");
         }
-        if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
+        if (adapt_fetch() > 0 && !g_deterministic) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
                             : o.pcie_mode == "dma" || o.pcie_mode == "direct" ? "--pcie-mode dma / direct"
                             : drive.d.plan == nullptr ? "no GPU plan"
                             : drive.d.pcie_num <= 0 ? "no PCIe share"
-                            : src.complement_ready() ? "the resident RAM mode" : nullptr;
+                            : (src.complement_ready() && src.resident_lent_slots() <= 0) ? "the resident RAM mode (no lend-region RAM copies)" : nullptr;
             if (off != nullptr) {
                 if (strata::core::adapt_fetch_is_default())
                     std::fprintf(stderr, "strata generate: STRATA_ADAPT_FETCH=2 (the default for this card) is not used in this run (%s)\n", off);
@@ -33337,9 +33361,13 @@ int main(int argc, char** argv) {
             std::thread adapt_thr;
             bool adapt_ok = true;
             if (!drive.d.usage.empty() && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
-                std::vector<float> usnap = drive.d.usage;
-                for (float& v : drive.d.usage) v *= o.adapt_decay;
-                adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
+                if (drive.d.fetch_admit == 2 && src.complement_ready() && src.resident_lent_slots() > 0) {
+                    for (float& v : drive.d.usage) v *= o.adapt_decay;
+                } else {
+                    std::vector<float> usnap = drive.d.usage;
+                    for (float& v : drive.d.usage) v *= o.adapt_decay;
+                    adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
+                }
             }
             strata::core::progress_at("spec loop: commit", (int64_t) T);
             const bool com_ok = round_is_tree ? ver.commit_tree(tree_path, a + 1, err) : ver.commit(a + 1, err);
@@ -33416,6 +33444,20 @@ int main(int argc, char** argv) {
             if (spec_cost && use_mtp && timed_round && !from_sfx) policy.observe_probs(dwin.data(), T_mtp - 1, a);
             if (timed_round && chain_n == 0) policy.observe(from_sfx, T, a, sfx_match, round_ms);
             else if (timed_round) policy.observe_chain(T_mtp, chain_n, a, cm, round_ms);
+            if (cli_pcie_auto.on) {
+                if (initial_round || !timed_round) {
+                    cli_pcie_auto.mark(drive.d.ms_run, drive.d.multi_misses);
+                } else {
+                    double tc_us = 0.0, rate = 0.0;
+                    const double nf = cli_pcie_auto.window(drive.d.ms_run, drive.d.multi_misses, o.pcie_frac, &tc_us, &rate);
+                    if (nf >= 0.0) {
+                        std::fprintf(stderr, "strata generate: PCIe share: %.1f us/expert (%.1f GB/s) against a %.1f GB/s link -> pcie_frac %.2f (was %.2f)\n",
+                                     tc_us, rate, cli_pcie_auto.link_gbps, nf, o.pcie_frac);
+                        o.pcie_frac = nf;
+                        drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
+                    }
+                }
+            }
             if (rounds % 64 == 0)
                 std::fprintf(stderr, "strata generate: position %lld, %lld tokens, %lld rounds\n", (long long) p,
                              (long long) produced.size(), (long long) rounds);

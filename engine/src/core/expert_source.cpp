@@ -5865,11 +5865,17 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (use[e] >= d.fetch_min && (d.in_flight.empty() || d.in_flight[lb + (size_t) e] == 0)) cq[nc++] = q;
             }
             std::stable_sort(cq, cq + nc, [&](int a, int b) { return use[ids[pcie_i0[a]]] > use[ids[pcie_i0[b]]]; });
+            // In resident RAM mode (FileExpertSource with complement loaded), only evict VRAM victims that
+            // ALREADY have a resident RAM copy (e.g. lend-region slots or previously admitted RAM experts).
+            // Overwriting such a slot via STRATA_ADAPT_FETCH loses zero RAM bytes and guarantees 0 SSD reads.
+            const FileExpertSource* fes_res = dynamic_cast<const FileExpertSource*>(d.src);
+            const bool guard_resident_ram = (fes_res != nullptr && fes_res->resident_bytes() > 0);
             int32_t vic[64];
             int nv = 0;
             for (int32_t e = 0; e < (int32_t) d.n_expert && nc > 0; ++e) {
                 if (d.res_mut[lb + (size_t) e] < 0 || d.fetch_mark[(size_t) e] != 0 ||
                     (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0)) continue;
+                if (guard_resident_ram && !fes_res->has_resident(d.layers, e)) continue;
                 if (nv < nc) vic[nv++] = e;
                 else if (use[e] < use[vic[nv - 1]]) vic[nv - 1] = e;
                 else continue;
