@@ -11127,7 +11127,8 @@ int main(int argc, char** argv) {
             for (const auto& d : slot_mtp)
                 mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
+        // df2_head_bytes() already prices the full draft head (~170 MiB); logits + small scratch is ~16 MiB (serve adds prompt staging).
+        if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (16 << 20) + (o.serve ? (112 << 20) : 0);
 #endif
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t max_blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
@@ -11180,13 +11181,22 @@ int main(int argc, char** argv) {
         // verify buffers, CUDA graph captures) came out of the reserve, so a card ended under the reserve it was asked
         // to keep. On Windows WDDM discrete GPUs, price kWddmLateAllocMib (384 MiB) so post-load free VRAM stays above
         // the WDDM floor after all late allocations and graph captures.
+        const int64_t base_wddm_late = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
+        // When STRATA_VERIFY_MAX_T <= 8 (e.g. q4_lite), verify arena (56 MiB) + 7 CUDA graphs (~55 MiB) consume ~111 MiB
+        // after the cache, not 192 MiB (which was sized for 12-token verify buffers); price 136 MiB so post-load free VRAM
+        // still lands right above --vram-reserve-mib without discarding ~45 expert cache slots.
+#if defined(STRATA_VERIFY_MAX_T) && STRATA_VERIFY_MAX_T <= 8
+        const int64_t adj_wddm_late = (wddm_discrete && !strata::qwen_defaults_026() && base_wddm_late > 136) ? 136 : base_wddm_late;
+#else
+        const int64_t adj_wddm_late = base_wddm_late;
+#endif
 #ifdef STRATA_RTX30_CUDA
         int rtx30_cur_dev = 0;
         if (cudaGetDevice(&rtx30_cur_dev) != cudaSuccess) { (void) cudaGetLastError(); rtx30_cur_dev = 0; }
         const int64_t rtx30_lazy_headroom = strata::core::rtx30_lazy_module_headroom_mib(rtx30_cur_dev, rtx30_lazy_mod);
-        const int64_t late_mib = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib) + rtx30_lazy_headroom;
+        const int64_t late_mib = adj_wddm_late + rtx30_lazy_headroom;
 #else  // not STRATA_RTX30_CUDA: the base text
-        const int64_t late_mib = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
+        const int64_t late_mib = adj_wddm_late;
 #endif  // STRATA_RTX30_CUDA
         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
             (int64_t) free_b, reserve, blob, min_slots, late_mib);
@@ -11800,7 +11810,7 @@ int main(int argc, char** argv) {
             if ((int64_t) free_b >= want - slack) break;
             // short by (want - free); a figure of 0 only says "at least": the first two such reads give back 1 GiB
             // each (under WDDM the free figure read before the allocation runs ~0.7 GiB high), later ones a quarter
-            int64_t give = want - (int64_t) free_b + (64ll << 20);
+            int64_t give = want - (int64_t) free_b + (wddm_discrete ? (16ll << 20) : (64ll << 20));
             if (free_b < ((size_t) 16 << 20))
                 give = std::max<int64_t>(give, ++zero_reads <= 2 ? 1ll << 30 : xcache.bytes() / 4);
             const int64_t keep_bytes = xcache.bytes() - give;
@@ -17983,9 +17993,9 @@ int main(int argc, char** argv) {
             const bool new_start = ps == nullptr || std::strcmp(ps, "old") != 0;
 #endif
             if (new_start) {
-                const double r = std::min(65.0, 4.0 * (double) pool.workers());
+                const double r = std::min(65.0, 4.5 * (double) (pool.workers() + 1));
                 const double f0 = std::min(pcie_share_max(), std::max(0.10, std::round(o.pcie_probe_gbps / (o.pcie_probe_gbps + pcie_pool_k(r) * r) * 20.0) / 20.0));
-                std::fprintf(stderr, "strata serve: PCIe share: start %.2f from %d pool workers (assumed %.0f GB/s of expert bytes) and the %.1f GB/s link (was %.2f)\n",
+                std::fprintf(stderr, "strata serve: PCIe share: start %.2f from %d pool workers + host (assumed %.0f GB/s of expert bytes) and the %.1f GB/s link (was %.2f)\n",
                              f0, pool.workers(), r, o.pcie_probe_gbps, o.pcie_frac);
                 o.pcie_frac = f0;
             }
@@ -32423,6 +32433,14 @@ int main(int argc, char** argv) {
         const bool cli_all_resident = !host_res.empty() &&
             std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
         if (o.pcie_frac_auto && !g_deterministic && !cli_all_resident && !multi_gpu && o.peer_device < 0 && o.pcie_probe_gbps > 0.0) {
+            const char* ps = std::getenv("STRATA_PCIE_START");
+            if (ps == nullptr || std::strcmp(ps, "old") != 0) {
+                const double r = std::min(65.0, 4.5 * (double) (pool.workers() + 1));
+                const double f0 = std::min(pcie_share_max(), std::max(0.10, std::round(o.pcie_probe_gbps / (o.pcie_probe_gbps + pcie_pool_k(r) * r) * 20.0) / 20.0));
+                std::fprintf(stderr, "strata generate: PCIe share: start %.2f from %d pool workers + host (assumed %.0f GB/s of expert bytes) and the %.1f GB/s link (was %.2f)\n",
+                             f0, pool.workers(), r, o.pcie_probe_gbps, o.pcie_frac);
+                o.pcie_frac = f0;
+            }
             const auto& lay = strata::kernels::cpu::expert_layout();
             double avg_blob = 0.0;
             if (native_pack && g.n_layers > 0) {
