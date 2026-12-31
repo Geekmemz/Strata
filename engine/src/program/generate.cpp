@@ -33515,7 +33515,11 @@ int main(int argc, char** argv) {
 #ifdef STRATA_Q4_LITE
                 max_new > 0 && want_cvec == cvec_cached
 #else
-                n < 4096 && want_cvec == cvec_cached
+                n < 4096 &&
+                (want_cvec == cvec_cached ||
+                 // A different cvec starts at token zero. It can overwrite the saved prefix
+                 // in its own mode if its full token budget fits, including speculative headroom.
+                 (!use_df2 && max_new > 0 && max_new <= 4096 - std::max<int64_t>(32, S) - n))
 #endif
 #ifdef STRATA_WITH_LOOP
                 && want_loop_key == loop_key_cached
@@ -41810,6 +41814,9 @@ int main(int argc, char** argv) {
                         live_imgs = std::move(side_preserve.long_imgs);
                         checks = std::move(side_preserve.long_checks);
                         cvec_cached = side_preserve.long_cvec;
+#ifndef STRATA_Q4_LITE
+                        if (cvec_cached != want_cvec) strata::kernels::cvec_set_enabled(cvec_cached);
+#endif
 #ifdef STRATA_WITH_LOOP
                         loop_key_cached = side_preserve.long_loop_key;
 #endif
