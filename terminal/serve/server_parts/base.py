@@ -280,11 +280,14 @@ class ContextOverflow(ValueError):
     does: a client that decides from the wording (Claude Code compacts on "prompt is too long", and shortens max_tokens on "input length and
     `max_tokens` exceed context limit") then does what it does for Anthropic's own error (#4838)."""
 
-    def __init__(self, text, *, prompt, context, max_new=None, min_room=None):
+    def __init__(self, text, *, prompt, context, max_new=None, min_room=None, reply_reserve=0):
         super().__init__(text)
         self.prompt, self.context, self.max_new, self.min_room = prompt, context, max_new, min_room
+        self.reply_reserve = reply_reserve
 
     def anthropic_text(self) -> str:
+        if self.reply_reserve:         # Hy4 reserves a prompt-dependent number of positions
+            return f"prompt is too long: {self}"
         if self.min_room:              # #5924: room left, but less than an answer needs: the client should compact
             return f"prompt is too long: {self.prompt} tokens > {self.context - CTX_SLACK - self.min_room} maximum; {self}"
         if self.max_new is None or self.prompt > self.context - CTX_SLACK - 1:     # the prompt alone leaves no room: the largest one that still leaves a token

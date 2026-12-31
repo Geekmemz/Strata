@@ -9208,31 +9208,35 @@ class Service:
                 if (self.fit_max_tokens and (self.family == "hy4-flash" or getattr(self.engine, "hy4_engine", False)))
                 else 0
             )
-            eff_fit_room = max(1, room - hy4_canon_pad) if room >= 1 else room
-            if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
-                if room < 1:
-                    # A prompt refused for the context is not kept (#567): the client cannot resend it unchanged.  The
-                    # other refusals (engine starting, images) keep it: the same prompt comes back and its encode is reused.
-                    self.forget_prompt(encoded_ids)
-                    raise ContextOverflow("request exceeds the context window: "
-                                          f"prompt ({eff_prompt_len} tokens) leaves no room to answer in the context "
-                                          f"({ctx}); requests are never truncated", prompt=eff_prompt_len, context=ctx)
-                max_new = eff_fit_room
-            elif max_new > eff_fit_room:
+            eff_fit_room = room - hy4_canon_pad
+            default_budget = max_new is None or max_new <= 0
+            if room < 1 and (default_budget or self.fit_max_tokens):
+                # A prompt refused for the context is not kept (#567): the client cannot resend it unchanged.  The
+                # other refusals (engine starting, images) keep it: the same prompt comes back and its encode is reused.
+                self.forget_prompt(encoded_ids)
+                raise ContextOverflow("request exceeds the context window: "
+                                      f"prompt ({eff_prompt_len} tokens) leaves no room to answer in the context "
+                                      f"({ctx}); requests are never truncated", prompt=eff_prompt_len, context=ctx)
+            if default_budget:
+                max_new = room  # Hy4 can still shorten this implicit budget by reserving positions.
+            if max_new > eff_fit_room:
                 floor = fit_floor(ctx)
                 req_floor = req.get("strata_min_completion_tokens") if isinstance(req, dict) else None
                 if isinstance(req_floor, int) and not isinstance(req_floor, bool) and req_floor > 0:
                     floor = max(floor, min(req_floor, max(floor, ctx // 4)))
-                if self.fit_max_tokens and room < floor:
+                if self.fit_max_tokens and eff_fit_room < floor:
                     # #5924: a clamp to a few hundred tokens left a thinking model no room to answer (or to write a tool
                     # call); agents resent the turn and wrote the same truncated sentence again and again.  The context is
                     # all but full: a 400 that says so makes the client compact (Claude Code reads "prompt is too long").
                     self.forget_prompt(encoded_ids)
+                    reserve = (f" after reserving {hy4_canon_pad} positions for Hy4 reply canonicalization"
+                               if hy4_canon_pad else "")
                     raise ContextOverflow("request exceeds the context window: "
-                                          f"the prompt ({eff_prompt_len} tokens) leaves {max(0, room)} of the {ctx}-token "
-                                          f"context, fewer than the {floor} an answer needs; Strata never truncates "
-                                          f"requests. Shorten the conversation, or send max_tokens {max(0, room)} or less",
-                                          prompt=eff_prompt_len, context=ctx, max_new=max_new, min_room=floor)
+                                          f"the prompt ({eff_prompt_len} tokens) leaves {eff_fit_room} of the {ctx}-token "
+                                          f"context{reserve}, fewer than the {floor} an answer needs; Strata never truncates "
+                                          f"requests. Shorten the conversation, or send max_tokens {eff_fit_room} or less",
+                                          prompt=eff_prompt_len, context=ctx, max_new=max_new, min_room=floor,
+                                          reply_reserve=hy4_canon_pad)
                 if not self.fit_max_tokens:
                     if max_new > room:
                         self.forget_prompt(encoded_ids)
@@ -9243,10 +9247,10 @@ class Service:
                                               "model's strata-<model>.json to shorten it to the room left (#545)",
                                               prompt=eff_prompt_len, context=ctx, max_new=max_new)
                 else:
-                    clamped = max(1, eff_fit_room)
-                    print(f"[strata] max_tokens {max_new} shortened to {clamped}: the prompt ({eff_prompt_len} tokens) leaves that much "
-                          f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
-                    max_new = clamped          # a shorter completion beats a 400 (the default)
+                    if not default_budget:
+                        print(f"[strata] max_tokens {max_new} shortened to {eff_fit_room}: the prompt ({eff_prompt_len} tokens) leaves that much "
+                              f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
+                    max_new = eff_fit_room          # a shorter completion beats a 400 (the default)
             if images:
                 # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
                 # request: one refused after it (the engine starting, no room) left it in the vision directory for good,
