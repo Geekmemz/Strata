@@ -6563,6 +6563,7 @@ size_t Engine::trim_kv_for(int keep_tokens) {
     if (st3) CK(cudaStreamSynchronize(st3));
     if (stc) CK(cudaStreamSynchronize(stc));
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
+    const size_t pool_before = pool_arena.mapped_bytes();
     const size_t ret_before = kv_arena.returned_chunks();
     if (pool_elastic && tier.nhot_active < tier.nhot &&
         pool_arena.chunk_size() == pool_arena.granule()) {
@@ -6597,7 +6598,15 @@ size_t Engine::trim_kv_for(int keep_tokens) {
         kv_logged = after;
         std::fprintf(stderr, "[kv] elastic trim: pos %d (keep %zu) freed %.3f GiB (mapped %.3f -> %.3f GiB, returned %zu chunks)\n",
                      pos, safe_keep, freed / 1073741824.0, before / 1073741824.0, after / 1073741824.0, returned);
-        restore_hot_pool_after_kv();
+        if (after == 0) {
+            restore_hot_pool_after_kv();
+        } else if (pool_elastic) {
+            // A partial rewind can give back only the bytes it freed. Start before
+            // shrink_with() so handles already returned to the pool count once.
+            const size_t gran = pool_arena.granule();
+            const size_t target = pool_before + freed / gran * gran;
+            if (target > 0) restore_hot_pool_after_kv(target);
+        }
         if (sm120_overlap_on) refresh_sm120_overlap_tables();
     }
     return freed;
