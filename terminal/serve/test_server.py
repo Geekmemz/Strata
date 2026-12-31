@@ -36,6 +36,39 @@ ANSWER = "xy" * 1000                             # longer than the old 1024 fall
 #                                                one token repeated, which the server ends at 256)
 
 
+class IdleWarmup(unittest.TestCase):
+    def setUp(self):
+        tok = ByteTokenizer()
+        self.engine = MockEngine(tok, "ok", max_context=512 * 1024)
+        self.engine.gen = 1
+        self.svc = Service(self.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.svc.idle_warmup_enabled = True
+        self.svc.idle_warmup_s = 2.0
+        self.svc.last_request_at = 10.0
+
+    def test_large_prompt_is_not_replayed_after_engine_reload(self):
+        for length in (2049, 315868):
+            with self.subTest(length=length), mock.patch.object(self.engine, "generate", return_value=iter(())) as generate:
+                self.svc.record_warmup_prompt([1] * 32)
+                self.svc.record_warmup_prompt([2] * length)
+                self.engine.gen += 1
+                self.svc._run_idle_warmup_once(now=13.0)
+                self.assertEqual([len(call.args[0]) for call in generate.call_args_list], [])
+
+    def test_short_prompt_warms_once_only_after_engine_reload(self):
+        for length in (32, 2048):
+            with self.subTest(length=length), mock.patch.object(self.engine, "generate", return_value=iter(())) as generate:
+                prompt = [3] * length
+                self.svc.record_warmup_prompt(prompt)
+                self.assertEqual(self.svc._run_idle_warmup_once(now=13.0), "already_warm")
+                generate.assert_not_called()
+
+                self.engine.gen += 1
+                self.assertEqual(self.svc._run_idle_warmup_once(now=13.0), "warmed")
+                self.assertEqual(self.svc._run_idle_warmup_once(now=14.0), "already_warm")
+                generate.assert_called_once_with(prompt, 4, {"temperature": 0.0}, mock.ANY)
+
+
 class VisionDecode(unittest.TestCase):
     def test_native_decoder_failure_uses_existing_normalization_once(self):
         for reply, expected_calls in (("ERR cannot read the image crop\nOK 450\n", 2),

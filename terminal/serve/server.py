@@ -8308,7 +8308,8 @@ class Service:
         and mark the current engine generation as having served a real turn so idle warmup NEVER replays the
         prompt without the assistant's reply and wipes the live KV state."""
         if prompt_ids and len(prompt_ids) >= 16:
-            self._last_warmup_prompt = list(prompt_ids)
+            # A fresh engine may have to prefill every token despite the four-token output limit.
+            self._last_warmup_prompt = list(prompt_ids) if len(prompt_ids) <= 2048 else None
         eng = getattr(self, "engine", None)
         if eng is not None:
             self._last_real_turn_gen = getattr(eng, "gen", 0)
