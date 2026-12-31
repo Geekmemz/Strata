@@ -73,6 +73,19 @@ inline long copy_events_created() {
     return p.events_created;
 }
 #if defined(STRATA_USE_HIP) && defined(STRATA_Q4_LITE)
+template <typename Run>
+inline cudaError_t hip_bounce_on_device(int dev, Run run) {
+    int cur = -1;
+    cudaError_t e = hipGetDevice(&cur);
+    if (e != cudaSuccess) return e;
+    if (cur == dev) return run();
+    e = hipSetDevice(dev);
+    if (e != cudaSuccess) return e;
+    e = run();
+    const cudaError_t restore = hipSetDevice(cur);
+    return e == cudaSuccess ? restore : e;
+}
+
 struct HipD2hPending {
     uint8_t* dst = nullptr;
     size_t off = 0;
@@ -93,6 +106,7 @@ struct ThreadCopyHandles {
     int hip_active_slot = 0;
     int hip_active_dev = -1;
     size_t hip_active_used = 0;
+    bool hip_active_needs_sync = false;   // no recorded event proves completion of the active DMA
     int hip_batch_depth = 0;
 #else
     void* hip_bounce = nullptr;
@@ -103,30 +117,27 @@ struct ThreadCopyHandles {
     ThreadCopyHandles& operator=(const ThreadCopyHandles&) = delete;
     ~ThreadCopyHandles() {
 #if defined(STRATA_USE_HIP) && defined(STRATA_Q4_LITE)
-        // Drain any bounce slot that still has GPU DMA in flight before returning buffers/events to the pool.
-        int cur_dev = -1;
-        const bool have_cur = (hipGetDevice(&cur_dev) == hipSuccess);
+        // If completion cannot be confirmed, keep the pinned allocations and their handles
+        // alive until process exit. A new thread must never take them from the pool.
+        const auto keep_out_of_pool = [&](int d) {
+            hip_bounce = {nullptr, nullptr};
+            streams[(size_t) d] = nullptr;
+            if ((size_t) d < events.size()) events[(size_t) d] = nullptr;
+            hip_bounce_events[(size_t) d] = {nullptr, nullptr};
+        };
         if (hip_active_used > 0 && hip_active_dir != 0) {
             const int d = hip_active_dev;
-            if (d >= 0 && (size_t) d < streams.size() && streams[(size_t) d] != nullptr) {
-                if (!have_cur || cur_dev != d) (void) hipSetDevice(d);
-                (void) hipStreamSynchronize(streams[(size_t) d]);
-            }
-            hip_active_used = 0;
-            hip_active_dir = 0;
-            hip_d2h_pending[hip_active_slot].clear();
+            const cudaStream_t s = streams[(size_t) d];
+            if (hip_bounce_on_device(d, [&] { return hipStreamSynchronize(s); }) != cudaSuccess)
+                keep_out_of_pool(d);
         }
         for (int k = 0; k < 2; ++k) {
             if (!hip_slot_busy[k]) continue;
             const int d = hip_slot_dev[k];
-            if (d >= 0 && (size_t) d < hip_bounce_events.size() && hip_bounce_events[(size_t) d][k] != nullptr) {
-                if (!have_cur || cur_dev != d) (void) hipSetDevice(d);
-                (void) hipEventSynchronize(hip_bounce_events[(size_t) d][k]);
-            }
-            hip_slot_busy[k] = false;
-            hip_d2h_pending[k].clear();
+            const hipEvent_t ev = hip_bounce_events[(size_t) d][k];
+            if (ev && hip_bounce_on_device(d, [&] { return hipEventSynchronize(ev); }) != cudaSuccess)
+                keep_out_of_pool(d);
         }
-        if (have_cur) (void) hipSetDevice(cur_dev);
 #endif
         CopyHandlePool& p = copy_handle_pool();
         std::lock_guard<std::mutex> lk(p.mu);
@@ -289,22 +300,23 @@ inline cudaError_t hip_bounce_drain_slot(ThreadCopyHandles& t, int slot, bool ap
         return cudaSuccess;
     }
     const int d = t.hip_slot_dev[slot];
-    int cur = -1;
-    const bool have_cur = (hipGetDevice(&cur) == hipSuccess);
-    if (have_cur && cur != d && d >= 0) (void) hipSetDevice(d);
-    cudaError_t e = hipSuccess;
-    if (d >= 0 && (size_t) d < t.hip_bounce_events.size() && t.hip_bounce_events[(size_t) d][slot] != nullptr) {
-        e = hipEventSynchronize(t.hip_bounce_events[(size_t) d][slot]);
-    }
-    if (have_cur && cur != d && d >= 0) (void) hipSetDevice(cur);
-    t.hip_slot_busy[slot] = false;
+    const hipEvent_t ev = t.hip_bounce_events[(size_t) d][slot];
+    const cudaError_t e = hip_bounce_on_device(d, [&] {
+        const cudaError_t wait = hipEventSynchronize(ev);
+        if (wait == cudaSuccess) t.hip_slot_busy[slot] = false;
+        return wait;
+    });
     if (e == cudaSuccess && apply_d2h && !t.hip_d2h_pending[slot].empty()) {
         const auto* base = static_cast<const uint8_t*>(t.hip_bounce[slot]);
         for (const auto& p : t.hip_d2h_pending[slot]) {
             std::memcpy(p.dst, base + p.off, p.n);
         }
     }
-    t.hip_d2h_pending[slot].clear();
+    if (e != cudaSuccess) {
+        for (auto& pending : t.hip_d2h_pending) pending.clear();
+    } else {
+        t.hip_d2h_pending[slot].clear();
+    }
     core::progress_beat();
     return e;
 }
@@ -313,27 +325,38 @@ inline cudaError_t hip_bounce_close_active(ThreadCopyHandles& t) {
     if (t.hip_active_used == 0 || t.hip_active_dir == 0) return cudaSuccess;
     const int d = t.hip_active_dev;
     const int slot = t.hip_active_slot;
-    int cur = -1;
-    const bool have_cur = (hipGetDevice(&cur) == hipSuccess);
-    if (have_cur && cur != d && d >= 0) (void) hipSetDevice(d);
-    cudaStream_t s = nullptr;
-    cudaError_t e = private_stream(s);
-    std::array<hipEvent_t, 2> evs = {nullptr, nullptr};
-    if (e == cudaSuccess) e = hip_bounce_events_for(d, evs);
-    if (e == cudaSuccess) e = hipEventRecord(evs[slot], s);
-    if (have_cur && cur != d && d >= 0) (void) hipSetDevice(cur);
+    // An active slot already has a stream and events on the device that submitted its DMA.
+    const cudaStream_t s = t.streams[(size_t) d];
+    bool needs_sync = true;
+    const cudaError_t e = hip_bounce_on_device(d, [&] {
+        if (t.hip_active_needs_sync) {
+            const cudaError_t wait = hipStreamSynchronize(s);
+            needs_sync = wait != cudaSuccess;
+            return wait;
+        }
+        const cudaError_t record = hipEventRecord(t.hip_bounce_events[(size_t) d][slot], s);
+        if (record == cudaSuccess) {
+            needs_sync = false;
+            t.hip_slot_busy[slot] = true;
+            t.hip_slot_dev[slot] = d;
+            t.hip_active_slot = slot ^ 1;
+        } else {
+            // The copies were queued before hipEventRecord failed. Keep their slot reserved
+            // unless a stream wait proves the DMA has stopped using it.
+            needs_sync = hipStreamSynchronize(s) != cudaSuccess;
+        }
+        return record;
+    });
     if (e != cudaSuccess) {
+        // Callers may release the destination of any deferred D2H in this failed batch.
+        for (auto& pending : t.hip_d2h_pending) pending.clear();
+    }
+    t.hip_active_needs_sync = needs_sync;
+    if (!needs_sync) {
         t.hip_active_used = 0;
         t.hip_active_dir = 0;
-        t.hip_d2h_pending[slot].clear();
-        return e;
     }
-    t.hip_slot_busy[slot] = true;
-    t.hip_slot_dev[slot] = d;
-    t.hip_active_used = 0;
-    t.hip_active_dir = 0;
-    t.hip_active_slot = slot ^ 1;
-    return cudaSuccess;
+    return e;
 }
 
 inline cudaError_t hip_bounce_flush(bool apply_d2h = true) {
@@ -412,6 +435,13 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
         static std::atomic<long> copies{0};
         if (++copies == at) return cudaErrorMemoryAllocation;
     }
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_LITE)
+    ThreadCopyHandles& handles = thread_copy_handles();
+    if (handles.hip_active_needs_sync) {
+        const cudaError_t e = hip_bounce_close_active(handles);
+        if (e != cudaSuccess) return e;
+    }
+#endif
     cudaStream_t s = nullptr;
     cudaError_t e = private_stream(s);
     if (e != cudaSuccess) return e;
