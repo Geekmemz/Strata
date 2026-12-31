@@ -437,7 +437,7 @@ def person_ram_reserve_gib(cfg: dict, environ=None) -> float | None:
     return n if n > 0 else None
 
 
-def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, exe: str | None = None) -> list[str]:
+def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, exe: str | None = None, visible_gpus: list[int] | None = None) -> list[str]:
     """The memory flags of a start of one of our packs, the Computer use rule exactly as Qwen4 has it (nemochonk_family.RAM_RESERVE_*):
     * `--ram-gib X`: the experts the card cannot hold are pinned in the RAM that is free NOW less the profile's reserve ("performance", the default: 2 GiB; "work": a fifth of the RAM, 5 to 8 GiB; the
       person's own STRATA_RAM_KEEP_GIB wins over both), at most the experts' size.  Made at every start from the live figure; ncx's own default (the free RAM less 20 GiB) is the conservative rule.
@@ -452,6 +452,15 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
         return args
     if str(cfg.get("backend") or "").lower() == "metal":
         return args
+    cards = _gpu_indices(cfg)
+    if visible_gpus:
+        try:
+            ordinal = int(_flag_value(args, "--peer-device") or "0")
+        except ValueError:
+            ordinal = 0
+        cards = [visible_gpus[0]]
+        if 0 < ordinal < len(visible_gpus):
+            cards.append(visible_gpus[ordinal])
     profile = nemochonk_family.resource_profile(cfg.get(nemochonk_family.RESOURCE_PROFILE_KEY))
     for flag in ("--ram-gib", "--vram-gib", "--vram-gib1"):
         if flag not in mine:
@@ -468,7 +477,7 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
             if "--peer-pool" in args:                            # the peer card holds a resident expert shard, so only the residual experts need pinned RAM
                 try:
                     # each card keeps ~6 GiB for trunk/KV/state/scratch (nemochonk_fit.fixed_gib), the rest of its VRAM holds experts
-                    held = sum(max(0.0, v - 6.0) for idx in _gpu_indices(cfg)[:2] if (v := _card_gib(idx, str(cfg.get("backend") or "").lower() in ("hip", "rocm"))) is not None)
+                    held = sum(max(0.0, v - 6.0) for idx in cards[:2] if (v := _card_gib(idx, str(cfg.get("backend") or "").lower() in ("hip", "rocm"))) is not None)
                     if held > 0:
                         need_gib = max(0.0, need_gib - held)
                 except Exception:                                # noqa: BLE001 - card sizes unreadable: pin for the full expert pack, as before
@@ -501,7 +510,6 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
     display_floor = (profile == "performance" and not headless and _has_linux_display(cfg, environ) and reserve_mib is None and not apu and not _amd_apu(cfg) and not cfg.get("unified"))
     work_vram = profile == "work" and not headless and reserve_mib is None and not apu and not _amd_apu(cfg) and not cfg.get("unified")
     if (reserve_mib or work_vram or display_floor or hold) and "--vram-gib" not in args and not apu and str(cfg.get("backend") or "").lower() != "sycl":
-        cards = _gpu_indices(cfg)
         lead_gib = _card_gib(cards[0], amd, hip_names=hip_names) if hip_names is not None else _card_gib(cards[0], amd)
         eff_reserve = reserve_mib if reserve_mib is not None else (
             nemochonk_family.vram_reserve_mib(profile, lead_gib, headless=headless, display_floor=display_floor)
@@ -528,7 +536,6 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
         except ValueError:
             ctx_val = nemochonk_family.DEFAULT_CONTEXT
         if ctx_val >= 131072:
-            cards = _gpu_indices(cfg)
             lead_gib = _card_gib(cards[0], amd, hip_names=hip_names) if hip_names is not None else _card_gib(cards[0], amd)
             if lead_gib:
                 from strata_control import nemochonk_fit
@@ -543,6 +550,24 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
 
 ENGINE_FLAGS_GGUF_RESERVE = "--vram-reserve-gb"
 PARALLEL_MAX = 8
+
+
+def generated_cuda_peer_args(cfg: dict, args: list[str], visible: list[int], mine: list[str]) -> list[str]:
+    """Refresh a generated ncx peer when a saved card choice shrinks to a pair or one card."""
+    from strata_control import user_args
+
+    if ("--peer-device" not in args or "--peer-device" in mine
+            or not isinstance(cfg.get(user_args.WRITTEN_KEY), list)
+            or not _is_ncx_model(_flag_value(args, "--model") or "")):
+        return args
+    if len(visible) == 2 and visible[0] != visible[1]:
+        groups = user_args.groups(args)
+        return user_args.flat([["--peer-device", "1"] if g[0] == "--peer-device" else g for g in groups])
+    if len(visible) < 2 or len(set(visible)) == 1:
+        args = _drop(args, "--peer-device")
+        if "--peer-pool" not in mine:
+            args = _drop(args, "--peer-pool")
+    return args
 
 
 def _peer_pool_args(args: list[str], cfg: dict) -> list[str]:
@@ -561,7 +586,7 @@ def _peer_pool_args(args: list[str], cfg: dict) -> list[str]:
     return args
 
 
-def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
+def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True, visible_gpus: list[int] | None = None) -> list[str]:
     """Merge saved engine arguments with explicit overrides and the slot count.
     The caller adds --serve. Resolve the drafter before computing memory reserves."""
     from strata_control import user_args
@@ -588,6 +613,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args += ["--cpu-threads", pw_val]
     overrides = [str(a) for a in mine]
     args = _pack_keys(args, cfg, overrides)
+    if visible_gpus is not None:
+        args = generated_cuda_peer_args(cfg, args, visible_gpus, overrides)
     args = _peer_pool_args(args, cfg)
     sycl = str(cfg.get("backend") or "").lower() == "sycl"
     if sycl:
@@ -635,7 +662,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             if announce:
                 print(f"[strata] NemoChonk runs up to {slots} text requests together. "
                       "Drafting is off. Conversation parking is off by default.", flush=True)
-    out = memory_args(args, cfg, overrides, exe=exe)
+    out = memory_args(args, cfg, overrides, exe=exe, visible_gpus=visible_gpus)
     # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
     out = [a for a in out if a != "--prompt-cache-spread"]
     if announce and (sycl or slots == 1):

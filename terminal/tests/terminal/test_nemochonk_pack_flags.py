@@ -88,7 +88,8 @@ class PackStarts(unittest.TestCase):
         self.assertEqual(out["args"], ["--ctx", str(F.DEFAULT_CONTEXT), "--peer-device", "1"])
         self.assertEqual(out["mode"], "split_pipeline")
         asym = N.launch_plan("Ultra", [{**card(0, 24), "compute_cap": "8.9"}, {**card(1, 32), "compute_cap": "12.0"}], 64.0)
-        self.assertEqual(asym["args"][asym["args"].index("--peer-device") + 1], "0")           # the stronger card (index 1) leads, the other is the expert tier
+        self.assertEqual(asym["peer_gpus"], [1, 0])  # The stronger physical card stays first.
+        self.assertEqual(asym["args"][asym["args"].index("--peer-device") + 1], "1")
         self.assertEqual(asym["mode"], "peer_direct")
         # 2x12 GB (2x3060) Compact stays single-GPU pool+RAM (#10329); 2x20 GB / 2x24 GB Ultra split via --peer-device (#11405)
         small_pair = N.launch_plan("Compact", [card(0, 12), card(1, 12)], 64.0)

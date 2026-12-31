@@ -2798,6 +2798,8 @@ def choose_roles(a, found) -> list:
                 break
             try:
                 roles = gpu_roles.roles_from_text(text, cards)
+                if getattr(a, "family", None) in NEMOCHONK_FAMILIES:
+                    a._roles_explicit = True
                 break
             except ValueError as e:
                 say(f"  {e}")
@@ -19148,11 +19150,12 @@ def nemochonk_ram_available_gib(ram_gib: float) -> float | None:
     return min(float(free), float(ram_gib)) if ram_gib else float(free)
 
 
-def nemochonk_plan(a, build, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path=None, vision_path=None, backend="cuda", card=None, ram_available_gib=None) -> dict:
+def nemochonk_plan(a, build, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path=None, vision_path=None, backend="cuda", card=None, ram_available_gib=None, primary_gpu=None) -> dict:
     """The plan of a NemoChonk start (strata_control/nemochonk_fit.py launch_plan): placement words and numbers, and the engine arguments the engine parses.  The model path is added by the caller."""
     return nemochonk_fit.launch_plan(build, cards, ram_gib, backend=backend, slots=int(getattr(a, "parallel", None) or 1), ctx=ctx, kv=nemochonk_kv(a), tier=getattr(a, "tier", None) or "auto", unified=unified, mac=mac, vision=vision,
                                      vision_device_choice=getattr(a, "vision_mode", None) or getattr(a, "vision", None), dmtp5=getattr(a, "mtp", None), dmtp5_path=dmtp5_path, vision_path=vision_path, vram_budget_gib=getattr(a, "vram_budget_gib", None) or None,
-                                     cpu_threads=getattr(a, "cpu_coexec", None) or None, card=card if isinstance(card, dict) else None, ram_available_gib=ram_available_gib)
+                                     cpu_threads=getattr(a, "cpu_coexec", None) or None, card=card if isinstance(card, dict) else None, ram_available_gib=ram_available_gib,
+                                     primary_gpu=primary_gpu)
 
 
 def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
@@ -19220,13 +19223,19 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         warn(f"{ctx} tokens is beyond the {nemochonk_family.MAX_CONTEXT} the model was trained for")
     ok(f"context: {ctx} tokens")
     pack = model in nemochonk_family.ALL_BUILDS
+    primary_gpu = None
+    if pack and backend == "cuda" and isinstance(getattr(a, "_roles", None), dict):
+        # The existing Main wins ties in the planner, which sorts by VRAM.
+        cards.sort(key=lambda c: c["index"] != gpu.get("index"))
+        if getattr(a, "_roles_explicit", False):
+            primary_gpu = gpu.get("index")
     slots = int(getattr(a, "parallel", None) or 1)
     if slots not in nemochonk_family.PARALLEL_CHOICES or (slots > 1 and (backend != "cuda" or not pack or unified or len(cards) != 1)):
         fail("NemoChonk runs 2 to 4 concurrent text requests on one NVIDIA GPU with an ncx pack.", "Use --parallel 1 for other setups.")
     model_name = nemochonk_family.build_file(model) if pack else (local.name if local is not None else model)
     if local is not None and not pack:
         say(f"  Your own file: {local} (used as it is; Strata's memory plan below is for the official builds)")
-    plan = nemochonk_plan(a, model if pack else rec_fn([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail), cards, ram_gib, unified, mac, ctx, vision, backend=backend, card=gpu, ram_available_gib=ram_avail)
+    plan = nemochonk_plan(a, model if pack else rec_fn([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail), cards, ram_gib, unified, mac, ctx, vision, backend=backend, card=gpu, ram_available_gib=ram_avail, primary_gpu=primary_gpu)
     say()
     say("  memory plan: " + plan["words"])
     say(f"    video memory in use {plan['vram_use_gib']:.1f} GiB, RAM {plan['ram_use_gib']:.1f} GiB, read from the SSD {plan['ssd_gib']:.1f} GiB" + (f", {len(plan['cards'])} cards together" if len(plan["cards"]) > 1 else ""))
@@ -19314,7 +19323,7 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     dmtp5_path = nemochonk_fetch_optional(a, nemochonk_family.DMTP5_FILE, side(nemochonk_family.DMTP5_FILE), shard_own(nemochonk_family.DMTP5_FILE), "drafting (DMTP5)") if (plan["dmtp5_planned"] and pack and may_fetch(nemochonk_family.DMTP5_FILE)) else None
     ok("drafting (DMTP5): " + (f"on ({dmtp5_path.name})" if dmtp5_path is not None else "off"))
     if pack:
-        plan = nemochonk_plan(a, model, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path, vis_path, backend=backend, card=gpu, ram_available_gib=ram_avail)
+        plan = nemochonk_plan(a, model, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path, vis_path, backend=backend, card=gpu, ram_available_gib=ram_avail, primary_gpu=primary_gpu)
     else:                                              # a community GGUF or the original folder: PR #10138's own plan (its MTP / projector companions are found beside the file)
         built = nemochonk_family.build_run_config(path, "component:strata-nemochonk", cards, ram_gib, ctx=ctx, mtp=getattr(a, "mtp", None) != "off")
         plan = {**plan, "args": built["args"][2:], "mode": built["mode"], "note": built["note"], "mtp": built["mtp"]}
@@ -19353,7 +19362,21 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         roles = GR.parse_saved(a._roles) or a._roles
         if not getattr(a, "_roles_cards", None) and hip and isinstance(amd, list):
             roles = {int(c["index"]): roles.get(int(c["index"]), "off") for c in rcards}
+        pair = plan.get("peer_gpus") if pack else None
+        if pair:
+            lead_idx, peer_idx = pair
+            # Automatic roles can name a primary outside the planned pair.
+            # Keep the eligible helpers visible and put the planned lead first.
+            roles = {i: "main" if i == lead_idx else "helper" if role == "main" else role
+                     for i, role in roles.items()}
         cfg.update(GR.mirror(roles, rcards))
+        if pair:
+            from serve.server_parts.engines import gpu_list
+            # For a peer engine, gpu_list uses the same Main-first order as serve.
+            args[args.index("--peer-device") + 1] = str(gpu_list(cfg).index(peer_idx))
+        cfg["gpus_asked"] = True
+    elif pack and plan.get("peer_gpus"):
+        cfg["gpu"] = plan["peer_gpus"]
         cfg["gpus_asked"] = True
     elif "--peer-device" in args and len(cards) >= 2:
         pi = args.index("--peer-device") + 1

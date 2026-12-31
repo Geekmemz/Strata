@@ -739,10 +739,11 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
                 vision: bool = True, vision_device_choice=None, dmtp5=None, dmtp5_path=None, vision_path=None, lookup: int = 0, expert_profile: str | None = None, vram_budget_gib: float | None = None,
                 ram_budget_gib: float | None = None, cpu_threads: int | None = None, promote: int = 3, disk_free_gib: float | None = None,
                 profile=None, ram_reserve_gib: float | None = None, ram_available_gib: float | None = None, vram_reserve_mib: float | None = None, card: dict | None = None,
-                kv_resident: int | None = None, kv_grow: bool | None = None) -> dict:
+                kv_resident: int | None = None, kv_grow: bool | None = None, primary_gpu: int | None = None) -> dict:
     """The whole plan of a start: our placement words and numbers (`plan`) with the engine arguments of a pack start (`pack_args`: ncx's flags, PACK_ENGINE_FLAGS).  `gpus`: dicts with index,
     vram_gb, compute_cap ... (empty for a unified-memory PC or no card).  The DMTP5 / Vision paths are written only when they are given (a file that is not there is no flag).
-    Keys of `plan`, plus args, mode (single_gpu | peer_direct | split_pipeline | peer_pool), note, ram_needed_gb, ram_ok."""
+    Keys of `plan`, plus args, mode, note, ram_needed_gb, ram_ok, and peer_gpus (physical [main, peer] for a CUDA pair).
+    primary_gpu pins the main card when the person assigned its role explicitly."""
     if backend == "metal":                               # a Mac: `--ctx N [--spec-pack DMTP5] [--vision VISION]` (METAL_ENGINE_FLAGS); CPU Pixtral vision, one pool; drafting & vision on by default when shards are there (#11505, #12287)
         want = dmtp5_wanted_metal(dmtp5)
         p = plan(build, [], ram_gib, ctx=ctx, vision=vision, vision_device_choice="cpu", dmtp5="on" if want else "off", kv=kv, tier=tier, unified=True, mac=True, disk_free_gib=disk_free_gib, backend="metal")
@@ -750,6 +751,11 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
         show_vision = bool(vision and vision_path)
         return {**p, "args": metal_args(p["ctx"], dmtp5_path if use else None, vision_path if show_vision else None), "mode": "metal_unified", "note": "Apple Silicon: one memory pool, Metal engine (serve line protocol)",
                 "ram_needed_gb": round(p["vram_use_gib"], 1), "ram_ok": float(ram_gib or 0) >= p["vram_use_gib"] * 0.9, "dmtp5": use, "dmtp5_planned": want, "mtp": use, "promote": 0}
+    backend_l = str(backend or "cuda").lower()
+    primary = next((g for g in (gpus or []) if g.get("index") == primary_gpu), None) if primary_gpu is not None and backend_l == "cuda" else None
+    if primary is not None:
+        helpers = [g for g in gpus if g is not primary]
+        gpus = [primary, *sorted(helpers, key=_vram_gib, reverse=True)[:1]]
     cards = [] if unified else [_vram_gib(g) for g in (gpus or [])]
     reserve_gib = (float(vram_reserve_mib) / 1024.0) if vram_reserve_mib not in (None, "") and float(vram_reserve_mib) > 0 else None          # the person's "GPU memory for other apps"
     lead = card if isinstance(card, dict) else max((g for g in (gpus or []) if isinstance(g, dict)), key=_vram_gib, default=None)      # `card`: the lead card (also carries UMA dedicated_gb / vram_gb)
@@ -758,8 +764,7 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
     chosen_gpus = list(gpus or [])
     if len(chosen_gpus) > MAX_GPUS:
         chosen_gpus = sorted(chosen_gpus, key=_vram_gib, reverse=True)[:MAX_GPUS]
-    asym = asymmetric_pair(chosen_gpus)
-    backend_l = str(backend or "cuda").lower()
+    asym = asymmetric_pair(chosen_gpus) if primary is None else None
     # ncx --peer-device (ncx_peer_engine.inc) on CUDA: with PEER-POOL fallback (#11405), two 20 GB+ cards (sum >= 36 GiB)
     # split NemoChonk Ultra/Compact across both cards (full VRAM tier or hybrid pool+RAM tier) instead of leaving half of VRAM unused;
     # smaller pairs (e.g. 2x12 GB RTX 3060) stay on single-GPU pool+RAM (#10329).
@@ -784,15 +789,16 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
     peer = None
     peer_gpu = None
     if use_peer:
-        peer = asym["peer"] if asym else int(chosen_gpus[1].get("index", 1))
-        peer_gpu = next((g for g in chosen_gpus if int(g.get("index", -1)) == peer), chosen_gpus[1])
-        lead_gpu = next((g for g in chosen_gpus if g is not peer_gpu), chosen_gpus[0])
+        lead_gpu, peer_gpu = chosen_gpus
+        if asym and int(lead_gpu.get("index", 0)) == asym["peer"]:
+            lead_gpu, peer_gpu = peer_gpu, lead_gpu
+        peer = 1  # The standalone plan exposes this pair as [main, peer].
     elif use_peer_pool:
         peer = 1
         peer_gpu = chosen_gpus[1]
         lead_gpu = chosen_gpus[0]
     elif len(chosen_gpus) >= 2 and not unified:
-        lead_gpu = next((g for g in chosen_gpus if asym and int(g.get("index", -1)) == asym["primary"]), None) or max(chosen_gpus, key=_vram_gib)
+        lead_gpu = primary or next((g for g in chosen_gpus if asym and int(g.get("index", -1)) == asym["primary"]), None) or max(chosen_gpus, key=_vram_gib)
         chosen_gpus = [lead_gpu]
         cards = [_vram_gib(lead_gpu)]
         p = plan(build, cards, ram_gib, ctx=ctx, vision=vision, dmtp5=dmtp5, kv=kv, backend=backend, tier=tier, unified=unified, mac=mac, vram_budget_gib=vram_budget_gib, disk_free_gib=disk_free_gib,
@@ -831,6 +837,8 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
     out = {**p, "args": args, "memory_args": memory_args, "mode": "peer_pool" if use_peer_pool else pn["mode"], "note": pn["note"], "ram_needed_gb": pn["ram_needed_gb"], "ram_ok": pn["ram_ok"], "dmtp5": use_dmtp5, "mtp": use_dmtp5, "promote": promote}
     out["dmtp5_planned"] = p["dmtp5"]                 # the plan wanted the drafter; `dmtp5` says whether the shard is there to write the flag for
     out["engine"] = "ncx"
+    if use_peer:
+        out["peer_gpus"] = [int(lead_gpu.get("index", 0)), int(peer_gpu.get("index", 1))]
     return out
 
 

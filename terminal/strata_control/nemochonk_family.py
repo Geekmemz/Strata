@@ -1214,4 +1214,5 @@ def build_run_config(
         "mtp": plan["mtp"],
         "mode": plan["mode"],
         "note": plan["note"],
+        **({"gpu": plan["peer_gpus"]} if "peer_gpus" in plan else {}),
     }

@@ -5821,7 +5821,13 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if ling32_kind.is_ling32(cfg):               # the Ling-3.2-Air engine takes its own flags (serve/ling32_kind.py)
         return ling32_kind.engine_args(cfg, exe, announce=announce)
     if nemochonk_kind.is_nemochonk(cfg):         # the NemoChonk-Nano-95B-A7B engine takes its own flags (serve/nemochonk_kind.py)
-        return nemochonk_kind.engine_args(cfg, exe, announce=announce)
+        visible = None
+        if (str(cfg.get("backend") or "cuda").lower() == "cuda" and "--peer-device" in cfg["args"]
+                and "CUDA_VISIBLE_DEVICES" not in (cfg.get("env") or {})):
+            visible = ordered_gpus(cfg)
+            if not visible and not gpu_all_off(cfg):
+                visible = None  # No card list overrides the inherited CUDA visibility.
+        return nemochonk_kind.engine_args(cfg, exe, announce=announce, visible_gpus=visible)
     if muse_kind.is_muse(cfg):                   # the Muse Glimmer engine takes its own flags (serve/muse_kind.py)
         return muse_kind.engine_args(cfg, exe, announce=announce)
     if dsv41_kind.is_dsv41(cfg):                 # DeepSeek-V4.1-Flash-1214 direct-GGUF engine takes its own flags (serve/dsv41_kind.py)

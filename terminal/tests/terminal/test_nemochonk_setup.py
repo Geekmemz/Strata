@@ -393,6 +393,47 @@ class Install(unittest.TestCase):
                 if want_peer:
                     self.assertEqual(cfg["args"][cfg["args"].index("--peer-device") + 1], "1", (vram, idx1))
 
+    def test_cuda_roles_use_the_planned_peer_visible_ordinal(self):
+        cards = [
+            {"index": 0, "name": "RTX 5060 Ti", "vram_gb": 16.0, "arch": "120", "speed": 2},
+            {"index": 1, "name": "RTX 3090", "vram_gb": 24.0, "arch": "86", "speed": 4},
+            {"index": 2, "name": "RTX 3090", "vram_gb": 24.0, "arch": "86", "speed": 4},
+            {"index": 3, "name": "RTX 3060", "vram_gb": 12.0, "arch": "86", "speed": 1},
+        ]
+        def run(order, main, explicit=False):
+            roles = {i: "main" if i == main else "helper" for i in order} if main is not None else None
+            with tempfile.TemporaryDirectory() as td:
+                home_dir = Path(td)
+                model = home_dir / F.build_file("GSQ-RCO-IQ3_S")
+                a = ns(models_dir=str(home_dir / "models"), model="GSQ-RCO-IQ3_S", context=262144,
+                       vision="no", mtp="off", _roles=roles, _roles_cards=cards, _roles_explicit=explicit)
+                with mock.patch.object(strata_setup, "nemochonk_fetch", return_value=model), \
+                        mock.patch.object(strata_setup, "nemochonk_tokenizer_files", return_value=None), \
+                        mock.patch.object(strata_setup, "done", return_value=True):
+                    self.assertEqual(self.run_install(a, cards[order[-1] if roles else order[0]], 123.0, home_dir,
+                                                      multi=[cards[i] for i in order]), 0)
+                return json.loads((home_dir / "strata-nemochonk-gsq-rco-iq3_s.json").read_text(encoding="utf-8"))
+
+        for order, main, explicit, expected_visible, expected_peer in (
+                ([3, 0, 1, 2], 2, False, [2, 3, 0, 1], 1),
+                ([3, 1, 2, 0], 0, False, [1, 3, 0, 2], 2),
+                ([3, 1, 2, 0], 0, True, [0, 3, 1, 2], 1),
+                ([2, 1], None, False, [2, 1], 1),
+                ([1, 2], None, False, [1, 2], 2)):
+            with self.subTest(order=order, main=main, explicit=explicit):
+                cfg = run(order, main, explicit)
+                with mock.patch.object(nemochonk_kind, "_card_gib", side_effect=lambda i, *_: cards[i]["vram_gb"]), \
+                        mock.patch.object(nemochonk_kind, "_ram_now", return_value=(123, 100)), \
+                        mock.patch.object(nemochonk_kind, "_amd_apu", return_value=False):
+                    args = server.engine_args({**cfg, "vram_reserve_mib": 1024}, announce=False)
+                env = server.child_env(cfg)
+                visible = [int(i) for i in env["CUDA_VISIBLE_DEVICES"].split(",")]
+                peer = int(args[args.index("--peer-device") + 1])
+                self.assertEqual(env["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+                self.assertEqual(visible, expected_visible)
+                self.assertEqual(visible[peer], expected_peer)
+                self.assertEqual(float(args[args.index("--vram-gib1") + 1]), cards[expected_peer]["vram_gb"] - 1)
+
     def test_hip_gpu_order_roles_and_visible_devices(self):
         cards = [
             {"index": 0, "name": "RX 6600", "vram_gb": 8.0, "arch": "gfx1032"},

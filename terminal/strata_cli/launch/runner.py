@@ -1562,7 +1562,22 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     if is_qwen4 and s.vision in ("off", "no"):
         cfg.pop("vision", None)                             # Serve adds --vision whenever it finds the reader section.
         a_changes["--vision"] = None                        # Override saved arguments and hand edits for this launch.
+    cuda_ncx = is_nemochonk and is_pack and str(cfg.get("backend") or "cuda").lower() == "cuda"
+    if cuda_ncx:
+        from strata_control import user_args
+        peer_flags = {"--peer-device", "--peer-pool"}
+        legacy = base.get("args") if user_args.WRITTEN_KEY not in base else []
+        # Legacy plain args have no record of which peer flags the writer generated.
+        peer_sources = user_args.merge(legacy, user_args.capture(base))
+        peer_edits = [g for g in user_args.groups(peer_sources) if g[0] in peer_flags]
+        user_rest = [g for g in user_args.groups(cfg.get(user_args.USER_KEY)) if g[0] not in peer_flags]
+        cfg[user_args.USER_KEY] = user_args.flat(user_rest + peer_edits)
     arg_layers.layer(cfg, a_changes, prev, bool_flags)       # the one place that decides which value an option has
+    if (cuda_ncx and gpus is not None
+            and "CUDA_VISIBLE_DEVICES" not in (cfg.get("env") or {})):
+        from serve import nemochonk_kind
+        from serve.server_parts.engines import gpu_list
+        cfg["args"] = nemochonk_kind.generated_cuda_peer_args(base, cfg["args"], gpu_list(cfg), cfg.get(user_args.USER_KEY, []))
     if is_qwen4 and not cfg.get(qwen4_family.LOOP_CONFIG_KEY):      # Loop is OFF (--loop off, or no Loop key): none of its flags stays, in either spelling, in "args" or in the person's copy in "user_args" (the layers above put them back from the installed config and the earlier launch)
         from strata_control import user_args as _ua_off
         loop_flags = frozenset(qwen4_family.ALL_LOOP_FLAGS)

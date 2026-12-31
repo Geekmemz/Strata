@@ -46,6 +46,69 @@ def derive(**kw):
     return R.derive_config(BASE, S.LaunchSettings(family="nemochonk", port=8123, **kw), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
 
 
+class CudaPeerSelection(unittest.TestCase):
+    def test_changing_cards_refreshes_the_generated_peer(self):
+        args = ["--model", PACK, "--peer-device", "2", "--peer-pool"]
+        base = {**BASE, "args": args, "args_written": args, "gpu": [2, 3, 0, 1]}
+        settings = S.LaunchSettings(family="nemochonk", port=8123)
+        from serve import nemochonk_kind, server
+
+        for cards in ([2, 1], [1, 2], [2]):
+            with self.subTest(cards=cards):
+                cfg = R.derive_config(base, settings, bool_flags=tune_knobs.BOOL_FLAGS, gpus=cards)
+                with mock.patch.object(nemochonk_kind, "memory_args", side_effect=lambda args, *a, **kw: args):
+                    served = server.engine_args(cfg, announce=False)
+                    # Apply to a config whose GPU list was edited without running the launcher too.
+                    edited = {**base, "gpu": cards[0] if len(cards) == 1 else cards}
+                    edited_args = server.engine_args(edited, announce=False)
+                env = server.child_env(cfg)
+                self.assertEqual(env["CUDA_VISIBLE_DEVICES"], ",".join(map(str, cards)))
+                want_peer = "1" if len(cards) == 2 else None
+                for actual in (cfg["args"], served, edited_args):
+                    self.assertEqual(value(actual, "--peer-device"), want_peer)
+                    self.assertEqual("--peer-pool" in actual, len(cards) == 2)
+        self.assertEqual(value(base["args"], "--peer-device"), "2")
+
+    def test_explicit_peer_stays_an_engine_ordinal(self):
+        from serve import nemochonk_kind, server
+        from strata_control import arg_layers
+
+        written = ["--model", PACK, "--peer-device", "1"]
+        override = ["--peer-device", "2"]
+        settings = S.LaunchSettings(family="nemochonk", port=8123, vision="off", mtp="off")
+        for base, extra in (
+                ({**BASE, "args": written, "args_written": written, "user_args": override}, None),
+                ({**BASE, "args": written[:-2] + override, "args_written": written}, None),
+                ({**BASE, "args": written[:-2] + override}, None),
+                ({**BASE, "args": written, "args_written": written}, {"--peer-device": "2"})):
+            with self.subTest(base=base, extra=extra):
+                cfg = R.derive_config(base, settings, bool_flags=tune_knobs.BOOL_FLAGS,
+                                      gpus=[2, 1], extra=extra)
+                arg_layers.stamp(cfg)
+                with mock.patch.object(nemochonk_kind, "_card_gib", return_value=24), \
+                        mock.patch.object(nemochonk_kind, "_ram_now", return_value=(123, 100)), \
+                        mock.patch.object(nemochonk_kind, "_amd_apu", return_value=False):
+                    args = server.engine_args({**cfg, "vram_reserve_mib": 1024}, announce=False)
+                self.assertEqual(value(args, "--peer-device"), "2")
+                # ncx rejects out-of-range ordinals and continues on ordinal zero.
+                # No generated second-card budget should accompany this command.
+                self.assertEqual(value(args, "--vram-gib"), "23")
+                self.assertNotIn("--vram-gib1", args)
+
+    def test_legacy_engines_and_explicit_visibility_keep_their_args(self):
+        from serve import nemochonk_kind, server
+
+        for changes in ({"backend": "hip"}, {"env": {"CUDA_VISIBLE_DEVICES": "1,2"}}):
+            base_args = ["--model", PACK, "--peer-device", "2"]
+            cfg = {**BASE, "args": base_args, "args_written": base_args, "gpu": [2, 1], **changes}
+            with self.subTest(changes=changes), mock.patch.object(
+                    nemochonk_kind, "memory_args", side_effect=lambda args, *a, **kw: args):
+                self.assertEqual(value(server.engine_args(cfg, announce=False), "--peer-device"), "2")
+        cfg = {**GGUF_BASE, "gpu": [2, 1]}
+        cfg["args"] = cfg["args_written"] = [*cfg["args"], "--peer-device", "2"]
+        self.assertEqual(value(server.engine_args(cfg, announce=False), "--peer-device"), "2")
+
+
 class Which(unittest.TestCase):
     def test_the_family_and_its_engine(self):
         r = runner_for("nemochonk")
