@@ -34613,14 +34613,20 @@ int main(int argc, char** argv) {
             // STRATA_CKPT_REREAD compares a restored checkpoint with a batched re-read, so it keeps every read batched.
             static const bool no_short = ::strata::program::RuntimeConfig::value("STRATA_CKPT_REREAD") != nullptr;
             int64_t req_short_read = o.short_read;   // STRATA_PIPELINE_SWITCH may set it per request (short_read=)
+#ifdef STRATA_Q4_LITE
+            const bool fallback_windows = !no_short && !short_read_off_once && !o.short_read_set &&
+                                          o.batch == 0 && !multi_gpu && !tp2_active && !peer.valid() &&
+                                          !mtp_room_open && !kvg.on && !pipe && !o.prefill_head_alias &&
+                                          req_imgs.empty();
+#endif
             if (short_read_off_once) {   // #3465: the request after non-finite logits in a prompt window
                 short_read_off_once = false;
                 req_short_read = 0;
                 std::fprintf(stderr, "strata serve: after non-finite logits in a prompt window (#3465): this request reads its "
                                      "whole prompt through the batched path, none of it through the verify windows\n");
             }
-            auto windows_ok = [&](int64_t a, int64_t b) -> bool {
-                if (no_short || b - a > req_short_read) return false;
+            auto windows_ok = [&](int64_t a, int64_t b, bool long_read = false) -> bool {
+                if (no_short || (!long_read && b - a > req_short_read)) return false;
                 if (sp.embd_rows != nullptr)
                     for (int64_t i = a; i < b; ++i)
                         if (sp.embd_rows[i] != nullptr) return false;
@@ -34804,7 +34810,7 @@ int main(int argc, char** argv) {
             };
 #endif
             // tokens [a, b) through the windows: commit all of them, then give the draft layer their residuals
-            auto read_windows = [&](int64_t a, int64_t b, std::string& e) -> bool {
+            auto read_windows = [&](int64_t a, int64_t b, std::string& e, bool long_read) -> bool {
                 // (STRATA_LOGPOS reads every window's logits: the serial loop)
                 // the pipelined prompt read stays two-stage (three or more stages read serially; only the decode overlaps)
                 if (pipe && n_stages == 2 && pl_pw >= 1 && ::strata::program::RuntimeConfig::value("STRATA_LOGPOS") == nullptr) return read_windows_pl(a, b, e);
@@ -34834,6 +34840,7 @@ int main(int argc, char** argv) {
                     if (!ver.set_slot_logit_bias(direct_slot, {}, e)) return false;
                 }
                 pp_exact = true;   // between windows the session is exactly at `a`
+                int64_t next_progress = a + 256;
                 for (int64_t q = a; q < b;) {
                     if (stop_req.load()) { e = "cancelled"; return false; }
                     pp_exact = false;   // until this window and the drafter's rows are in
@@ -34901,6 +34908,14 @@ int main(int argc, char** argv) {
                     q += T;
                     pp_reached = q;   // #471
                     pp_exact = true;
+                    if (long_read && q >= next_progress && q < b) {
+                        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
+                        std::printf("PP %lld %lld %.0f %.1f\n", (long long) q, (long long) pp_total, ms,
+                                    ms > 0.0 ? 1000.0 * (double) (q - pp_from) / ms : 0.0);
+                        strata::core::progress_beat();
+                        std::fflush(stdout);
+                        next_progress = q + 256;
+                    }
                 }
                 // the batched prompt path (other streams), checkpoints and snapshots may follow: the last commit first
                 if (!(batch_direct_slot ? ver.commit_slot_prefixes_wait(e) : ver.wait_commit(e))) return false;
@@ -35115,7 +35130,9 @@ int main(int argc, char** argv) {
             };
             bool itl_lent_capped = false;
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
-            auto lend = [&](int64_t tokens, std::string& e, int64_t exact, int64_t kv_stage_end = 0) -> bool {
+            auto lend = [&](int64_t tokens, std::string& e, int64_t exact, int64_t kv_stage_end = 0,
+                            bool* streamed_no_fit = nullptr) -> bool {
+                if (streamed_no_fit != nullptr) *streamed_no_fit = false;
                 seg_lend = 0;
                 itl_lent_capped = false;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
@@ -35290,6 +35307,7 @@ int main(int argc, char** argv) {
                             need_p = part_slots(p, want_p, tail_p, kv_stage_p);
                         }
                         if (need_p <= 0 || need_p > lendable) {
+                            if (streamed_no_fit != nullptr) *streamed_no_fit = kv_stage_p > 0;
                             e = "prefill: no chunk of this request fits the slots that can be lent (#2090)";
                             return false;
                         }
@@ -37363,13 +37381,7 @@ int main(int argc, char** argv) {
                 err.clear();
                 const bool sb_needs_part = strata::prefill::suffix_batch_enabled() && !co_set.empty() && !co_suffix_done &&
                                            admit_slot >= 0 && req_imgs.empty() && !(co_lcp_cut > 0 && to <= co_lcp_cut);
-                const bool win = !sb_needs_part && windows_ok(at, to);
-                if (win && !refill(err)) {
-                    exit_if_gpu_fatal(err);
-                    std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
-                    std::fflush(stdout);
-                    return 1;
-                }
+                bool win = !sb_needs_part && windows_ok(at, to);
                 // a read going on in a planned segment gets the loan it was read with (what is left would size
                 // another, and the loan decides which experts are read in place: bits)
                 const int64_t plan_lend = resume_plan.chunk > 0 && at == resume_plan_at && to == resume_plan_end
@@ -37393,9 +37405,32 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (!win && !lend(scratch_rows, err, plan_lend, to)) {
+                bool streamed_no_fit = false;
+                if (!win && !lend(scratch_rows, err, plan_lend, to, &streamed_no_fit)) {
+#ifdef STRATA_Q4_LITE
+                    // The verifier resolves selected KV blocks in its resident pool, so it can read text
+                    // beyond the length that fits the batched path's prompt-sized staging.
+                    win = streamed_no_fit && fallback_windows && !sb_needs_part && resume_plan.chunk <= 0 &&
+                          pf_parts.size() == 1 && windows_ok(at, to, true);
+#endif
+                    if (!win) {
+                        exit_if_gpu_fatal(err);
+                        std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
+                        std::fflush(stdout);
+                        return 1;
+                    }
+                    std::fprintf(stderr, "strata serve: %s; reading the prompt in verify windows\n", err.c_str());
+                    err.clear();
+                }
+                if (win && !refill(err)) {
                     exit_if_gpu_fatal(err);
-                    std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
+                    std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                    std::fflush(stdout);
+                    return 1;
+                }
+                // The failed lend may have refilled its previous loan without publishing the restored slots.
+                if (win && streamed_no_fit && res_upload() != cudaSuccess) {
+                    std::printf("ERR uploading restored expert slots before prompt verify windows failed\n");
                     std::fflush(stdout);
                     return 1;
                 }
@@ -37406,7 +37441,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
                 st_lap(StartPart::setup);
 #endif
-                const bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
+                const bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err, streamed_no_fit) : read_part(at, to, err));
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
                 st_lap(win ? StartPart::windows : StartPart::chunks);
 #endif
