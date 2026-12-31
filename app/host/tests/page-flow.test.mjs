@@ -23,6 +23,7 @@ import { done, profile, start, until, wait } from './helpers/two-windows-rig.mjs
 import { mount, problems } from './helpers/small-react.mjs';
 import { MODE_PRESETS } from '../server/agent/profile.mjs';
 import { PLAN_ONLY, planDecision } from '../server/agent/plugins/strata-gate.mjs';
+import { ActivityGroups } from '../server/agent/deliverables.mjs';
 
 const BOOT = { '/api/setup': {}, '/api/models': { variants: [], loaded: 'm' }, '/api/engine': {}, '/api/workspaces': { workspaces: [] } };
 const plan = (state, updatedAt) => ({ id: 'plan_1', title: 'Pagoda', state, updatedAt, steps: [{ id: 's1', text: 'Build it' }] });
@@ -70,6 +71,49 @@ test('the board: a paused goal waits for the person and a stopped answer is no f
   await w.flushSessions(); assert.deepEqual(heard, [0, 0, 1], 'only the finished work is told by the sound');
   const board = page => { const b = page.boardCards({ tasks: [], sessions: page.getState().sessions, liveChats: [], loopChats: [], pending: [], activeSession: null, now: Date.now() }); return [b.need, b.columns.attention.map(c => [chats[c.id], c.reason.kind]), b.columns.done.map(c => `${chats[c.id]}: ${c.chip.text}`).sort()]; };
   for (const page of [w, await open()]) assert.deepEqual(board(page), [1, [['Pause', 'goal-paused']], ['Good: Finished', 'Stop: Stopped by you']]);
+});
+
+test('a file found at the end of tool work leaves the final answer outside the collapsed checklist', async t => {
+  const answer = 'Here is the final answer.', finish = Promise.withResolvers();
+  const file = { type: 'deliverable', path: 'result.png', abs: '/results/result.png', name: 'result.png', kind: 'image', status: 'created', size: 128 };
+  const { open, store } = await profile(t, { get: path => BOOT[path] ?? null, stream: async (_, body, frame) => {
+    const groups = new ActivityGroups({ emit: frame });
+    frame(start);
+    frame({ type: 'delta', text: 'I will check the files. ' });
+    for (const n of [1, 2, 3]) {
+      const tool = { id: 'read' + n, name: 'read', args: { path: `${n}.txt` }, state: 'done' };
+      frame({ type: 'agent-tool', tool });
+      groups.card(tool);
+    }
+    groups.text();
+    frame({ type: 'delta', text: answer });
+    await finish.promise;
+    frame(file);
+    groups.addFile(file);
+    groups.end();
+    frame(done);
+  } });
+  const page = await open(); await page.bootstrap(); const { id } = page.newSession();
+  const run = page.sendMessage('Check the files');
+  t.after(() => finish.resolve());
+  await until(() => page.rows(id).at(-1)?.endsWith(answer), 'the streamed answer');
+  const screen = mount(page.ChatScreen); t.after(() => screen.close());
+  const inBubble = screen => screen.find('div').filter(n => n.props.className === 'st-bubble')
+    .flatMap(n => n.kids.filter(k => k.tag === 'Markdown').map(k => k.props.text));
+  assert.ok(inBubble(screen).includes(answer), 'the answer is visible while streaming');
+  finish.resolve();
+  await run; await page.flushSessions();
+  assert.equal(JSON.parse(await store.read(id)).session.messages.at(-1).content, 'I will check the files. ' + answer);
+  assert.equal(screen.find('ResultFiles')[0].props.files[0].path, file.path);
+  assert.ok(inBubble(screen).includes(answer), 'the answer is still visible when the turn ends');
+  assert.ok(!inBubble(screen).includes('I will check the files. '), 'intermediate prose stays under the checklist');
+  const checklist = screen.find('StageChecklist')[0];
+  assert.ok(checklist.props.children.flat().some(child => child.props?.group?.files[0]?.path === file.path), 'the closing file group stays in the checklist');
+  assert.equal(screen.find('CopyBtn').find(n => n.props.label === 'Response').props.text, answer);
+  const reopened = await open(); await reopened.bootstrap(); reopened.selectSession(id);
+  await until(() => reopened.chat(id).messages.at(-1)?.content.endsWith(answer), 'the answer was loaded');
+  const reopenedScreen = mount(reopened.ChatScreen); t.after(() => reopenedScreen.close());
+  assert.ok(inBubble(reopenedScreen).includes(answer), 'a saved reply still shows its final text');
 });
 
 test('a message into a running answer leaves the card of the running command where it is: one card', async t => {

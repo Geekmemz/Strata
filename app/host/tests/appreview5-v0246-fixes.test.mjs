@@ -343,8 +343,13 @@ test('Problem 5: No duplicate live tok/s in chat StatusLine, boilerplate activit
   assert.doesNotMatch(chatSrc, /\bfinishedWork\b/);
   assert.doesNotMatch(chatSrc, /<WorkingFiles\b/);
   assert.match(chatSrc, /const hasStage = !!stageSummary && !planCard && !m\.timeSkipId;/);
-  assert.match(chatSrc, /const stagePriorBlocks = hasStage && grouped \? \(finalBlock >= 0 \? m\.blocks!\.slice\(0, finalBlock\) : m\.blocks!\) : \[\];/);
   assert.match(chatSrc, /hasStageChecklist=\{hasStage\}/);
+  const { finalTextBlockIndex } = await loadTs('src/lib/chat-visible.ts');
+  const prose = { kind: 'text', text: 'I will check the files.' };
+  const fileGroup = { kind: 'group', closed: true, line: '', files: [{ path: 'result.png' }] };
+  assert.equal(finalTextBlockIndex([prose, fileGroup]), 0);
+  assert.equal(finalTextBlockIndex([prose, { ...fileGroup, line: 'Ran a command' }, fileGroup]), -1,
+    'a file group after actual tool activity does not promote earlier prose into the answer');
 });
 
 test('All 10 locale files contain synchronized apprev5 keys', () => {

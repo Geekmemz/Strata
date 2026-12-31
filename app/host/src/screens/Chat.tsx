@@ -1,5 +1,5 @@
 import { webSummary } from '../lib/chat-sources';
-import { visibleAnswer, visiblePrompt } from '../lib/chat-visible';
+import { finalTextBlockIndex, visibleAnswer, visiblePrompt } from '../lib/chat-visible';
 import { inWords } from '../lib/app-lines';
 import { localeTag, tr } from '../lib/i18n';
 import { sessionTitle } from '../lib/session-title';
@@ -1647,11 +1647,8 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
     const toolRows = m.tools?.filter(t => t.state !== 'proposed' && (t.name !== 'todo_write' || t.state === 'error') && shownToolCard(t, grouped, hideFailedTools)) ?? [];
     const hasStage = !!stageSummary && !planCard && !m.timeSkipId;
     const outsideStageTool = (t: ToolCall) => !hasStage || (!!m.streaming && (t.state === 'denied' || !!t.background));
-    const lastBlockIsText = grouped && m.blocks?.at(-1)?.kind === 'text';
-    // Keep one consistent block partitioning across live streaming and completion so intermediate steps
-    // stay inside StageChecklist instead of flashing open in the bubble and suddenly disappearing on done.
-    const finalBlock = hasStage && lastBlockIsText ? m.blocks!.length - 1 : -1;
-    const stagePriorBlocks = hasStage && grouped ? (finalBlock >= 0 ? m.blocks!.slice(0, finalBlock) : m.blocks!) : [];
+    const finalBlock = hasStage && grouped ? finalTextBlockIndex(m.blocks) : -1;
+    const stageBlocks = hasStage && grouped ? m.blocks!.filter((_, i) => i !== finalBlock) : [];
     const split = hasStage && !grouped && m.finalTextAt && m.content.slice(m.finalTextAt).trim() ? m.finalTextAt : 0;
     const activeDraftTargets = m.streaming && m.drafts?.length
         ? new Set(m.drafts.map(d => (d.target ?? '').split(/[\\/]/).filter(Boolean).at(-1)?.toLowerCase()).filter(Boolean))
@@ -1680,7 +1677,7 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
         <StageChecklist summary={stageSummary} streaming={!!m.streaming}
           startedAt={m.streaming ? (Date.parse(m.at) || undefined) : undefined}
           finishedDurationMs={!m.streaming ? (m.durationMs ?? workLog?.totalDurationMs) : undefined}>
-          {stagePriorBlocks.length > 0 && stagePriorBlocks.map(renderBlock)}
+          {stageBlocks.map(renderBlock)}
           {split > 0 && <Markdown text={m.content.slice(0, split)} onOpenLink={onOpenLink} imageSession={activeSession}/>}
           {toolRows.filter(t => !outsideStageTool(t) && (t.state === 'error' || t.state === 'denied' || t.unsure || !!t.background)).map(t => <ToolCard key={t.id} tool={t}/>)}
         </StageChecklist>}
