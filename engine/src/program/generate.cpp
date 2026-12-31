@@ -6481,6 +6481,13 @@ int main(int argc, char** argv) {
                         o.no_prefill_borrow = true;
                         o.vram_elastic = false;
                         o.adapt_every = 0;
+                        if (o.serve && o.prompt_cache > 0) {
+                            const bool park_conversations = o.conversation_cache_mib != 0 && o.conversation_cache_slots > 0;
+                            std::fprintf(stderr, "[strata-tp2] WARNING: TP=2 disables the prompt cache%s. "
+                                                 "Each request reads the whole prompt again. Restart with --tp 1 "
+                                                 "(or STRATA_TP=1 when --tp is auto) to keep your cache settings.\n",
+                                         park_conversations ? " and the conversation cache" : "");
+                        }
                         o.prompt_cache = 0;
                         o.conversation_cache_mib = 0;
                         o.pcie_frac = 0.0;
