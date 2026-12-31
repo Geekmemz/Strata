@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -45,6 +47,45 @@ class OwnFolderShardNames(unittest.TestCase):
             self.assertIsNone(setup.qwen4_gguf_own_file("mmproj", folder, "UD-IQ4_XS"))
             (folder / "mmproj-F16.gguf").write_bytes(BLOB)
             self.assertEqual(setup.qwen4_gguf_own_file("mmproj", folder, "UD-IQ4_XS"), folder / "mmproj-F16.gguf")
+
+    def test_local_iq3_s_setup_argument_stays_out_of_download_menu(self):
+        build = "UD-IQ3_S"
+        argv = [sys.executable, str(HERE.parent / "setup.py"),
+                "--family", qwen4_family.FAMILY, "--model", build]
+        local = subprocess.run([*argv, "--gguf-dir", ".", "--help"], capture_output=True, text=True)
+        self.assertEqual(local.returncode, 0, local.stderr)
+        download = subprocess.run(argv, capture_output=True, text=True)
+        self.assertEqual(download.returncode, 2, download.stderr)
+        self.assertIn("and --gguf-dir", download.stderr)
+        self.assertNotIn(build, qwen4_family.offered_builds("cuda"))
+        self.assertNotIn(build, qwen4_family.GGUF_BUILDS)
+
+    def test_local_iq3_s_rejects_unpinned_or_missing_shards(self):
+        build = "UD-IQ3_S"
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            a = ns(gguf_dir=str(folder))
+            files = qwen4_family.gguf_files(build)
+            digest = hashlib.sha256(BLOB).hexdigest()
+            for role in ("shard1", "shard2"):
+                name = files[role][0]
+                files[role] = name, len(BLOB), digest
+                path = folder / name
+                with mock.patch.object(qwen4_family, "gguf_files", return_value=files), \
+                        mock.patch.object(setup, "own_gguf_is_whole", return_value=True), \
+                        mock.patch.object(setup, "mark_text", return_value=None), \
+                        mock.patch.object(setup, "mark"), \
+                        mock.patch.object(setup, "download") as download:
+                    with self.assertRaises(SystemExit):
+                        setup.qwen4_gguf_fetch(a, role, folder, True, build)
+                    for bad in (b"X" * len(BLOB), BLOB + b"X"):
+                        path.write_bytes(bad)
+                        with self.assertRaises(SystemExit):
+                            setup.qwen4_gguf_fetch(a, role, folder, True, build)
+                        self.assertEqual(path.read_bytes(), bad)
+                    path.write_bytes(BLOB)
+                    self.assertEqual(setup.qwen4_gguf_fetch(a, role, folder, True, build), path)
+                    download.assert_not_called()
 
     def test_a_renamed_three_shard_folder_uses_its_first_shard(self):
         with tempfile.TemporaryDirectory() as d:

@@ -241,6 +241,12 @@ class TestC2C3C4CatalogImportDedup(unittest.TestCase):
         data = json.loads(table_path.read_text(encoding="utf-8"))
         self.assertGreaterEqual(len(data["builds"]), 30)
         by_name = {b["build"]: b for b in data["builds"]}
+        local = by_name["UD-IQ3_S"]
+        filename, size, sha = q4.gguf_files("UD-IQ3_S")["shard1"]
+        self.assertEqual((local["shard1_name"], local["shard1_bytes"], local["shard1_sha256"]),
+                         (filename, size, sha))
+        self.assertEqual(local["revision"], q4.GGUF_REVISION)
+        self.assertFalse(local["menu"])
         self.assertAlmostEqual(by_name["UD-Q4_K_XL"]["vram_min_gib"], 25.4, places=1)
         self.assertAlmostEqual(by_name["UD-Q6_K_XL"]["vram_min_gib"], 30.4, places=1)
         self.assertAlmostEqual(by_name["GSQ-RCO-Q3_K"]["kl"], 0.050, places=3)

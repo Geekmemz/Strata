@@ -949,8 +949,8 @@
       "menu": false,
       "maker": "Unsloth",
       "shard1_name": "Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf",
-      "shard1_bytes": 18288935008,
-      "shard1_sha256": "f90fbe8b2910dab37fb5302320f68282c760370834011f3b914f07641f02380b",
+      "shard1_bytes": 18365120608,
+      "shard1_sha256": "2a4b83f05d1f335012f9dc1368c8ddfc7ab409d4a00361c6fe8931e075be80bf",
       "ple_kind": "IQ4_NL",
       "ple_bytes": 11520258240,
       "vram_min_gib": 19.5,
@@ -965,7 +965,7 @@
         "metal"
       ],
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "remote": "UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf"
     },
     {

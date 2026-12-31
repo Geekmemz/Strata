@@ -103,6 +103,36 @@ def test_same_size_other_fingerprint_is_rejected(tmp_path, monkeypatch, build):
     assert plan["candidate_selection"] is None
 
 
+def test_hidden_iq3_s_import_flows_to_local_setup(tmp_path, monkeypatch):
+    from strata_cli.launch.runner import Runner
+    from strata_cli.launch.settings import LaunchSettings
+
+    build = "UD-IQ3_S"
+    gguf_files = q4.gguf_files
+    def small_files(model=None):
+        files = gguf_files(model)
+        if model == build:
+            for role, data in zip(("shard1", "shard2"), _small_contents()):
+                name, _size, sha = files[role]
+                files[role] = name, len(data), sha
+        return files
+    monkeypatch.setattr(q4, "gguf_files", small_files)
+    monkeypatch.setitem(models._QWEN4_HEADERS, build, (4, 132, frozenset({"IQ4_NL", "Q8_0"})))
+    files_in(tmp_path, build)
+    plan = models.plan_import(str(tmp_path))
+    assert plan["issues"] == []
+    candidate = plan["candidate_selection"]
+    assert (candidate["family"], candidate["model"]) == (q4.FAMILY, build)
+    with Home(), mock.patch.object(Catalog, "hardware", return_value=HW_12):
+        status, out, err = run_cli(["launch", "--model-path", str(tmp_path), "--plan", "--no-tui"])
+        assert status == 0, err or out
+        assert f"{q4.FAMILY} {build}".casefold() in out.casefold()
+        settings = LaunchSettings(family=candidate["family"], model=candidate["model"], model_path=str(tmp_path))
+        args = Runner(settings, catalog=Catalog()).setup_args()
+    assert args[args.index("--model") + 1] == build
+    assert args[args.index("--gguf-dir") + 1] == str(tmp_path)
+
+
 @pytest.mark.parametrize("pick_first", [False, True])
 def test_launch_plan_infers_family_from_pinned_files(tmp_path, build, pick_first):
     paths = files_in(tmp_path, build)

@@ -5425,18 +5425,19 @@ def drop_bad(dst: Path) -> None:
         pass
 
 
-def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, also: tuple = (), also_note: str | None = None) -> None:
+def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, also: tuple = (), also_note: str | None = None, *, strict: bool = False) -> None:
     """A shard's size and SHA-256 against the pinned values (the Unsloth file); the result is kept in its finish mark,
     so the ~5 minutes of hashing 111 GB happen once.  A wrong file is deleted, so the next run downloads it again.
     `repair` (a downloaded file's own re-reader, see repair_download): the wrong file is first compared with the server
     piece by piece and only the damaged pieces are written again, then it is checked a second time.
-    `also`: other SHA-256 values that are the same file for Strata's purposes."""
+    `also`: other SHA-256 values that are the same file for Strata's purposes.
+    `strict`: require a published pin even for a complete local GGUF."""
     m = s.with_name(s.name + ".done")
     kept = mark_text(s)
     if kept is not None and any(f"sha256 {x}" in kept for x in (sha, *also)):
         return
     have = s.stat().st_size if s.exists() else -1
-    if own and have > 0 and have != size and own_gguf_is_whole(s):
+    if own and not strict and have > 0 and have != size and own_gguf_is_whole(s):
         # a fine-tune or another build with the layout of the published file (#3777: 96 bytes apart): recommend, never refuse
         warn(f"{s.name} is {have:,} bytes; the published file is {size:,}. It is a complete GGUF file, so Strata uses it as it is; "
              "it may be another version or a fine-tune, so check a few answers before you rely on it")
@@ -5463,7 +5464,7 @@ def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, 
         mark(s, f"sha256 {digest}")
         return
     if digest != sha:
-        if own and own_gguf_is_whole(s):
+        if own and not strict and own_gguf_is_whole(s):
             warn(f"{s.name} is not the published file (SHA-256 {digest[:12]}..., expected {sha[:12]}...) but it is a complete GGUF file, so "
                  "Strata uses it as it is; it may be another version or a fine-tune, so check a few answers before you rely on it")
             return
@@ -13511,6 +13512,8 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
 #: Qwen Qwen4-35B-A3B (`.strata` v1.2, three builds Compact / Balanced / Ultra + a PLE n-gram GGUF + optional Vision, MTP and Loop): the engine is the shape engine of the q4_lite geometry
 #: (component strata-q4-lite, a compile of the Strata engine program; strata_control/shape_engine.py).  Its own installer, install_qwen4; files, sizes, the build rule and the engine-pick
 #: table are strata_control/qwen4_family.py and qwen4_fit.py.  The command line the engine takes is qwen4_family.ENGINE_FILE_FLAGS (provisional until Q4-CORE's CORE-API.md).
+QWEN4_LOCAL_ONLY = "UD-IQ3_S"
+
 QWEN4_FAMILIES = {
     qwen4_family.FAMILY: {
         "title": qwen4_family.TITLE, "by": qwen4_family.BY, "tag": qwen4_family.TAG, "name": qwen4_family.FAMILY, "arch": qwen4_family.ARCH, "qwen4": True, "vision": qwen4_family.DEFAULT_VISION,
@@ -14023,6 +14026,8 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
         alt = qwen4_gguf_own_file(role, folder, build)         # the person's own Unsloth folder keeps shard 2 under its own quant's name (#7881)
         if alt is not None:
             dst, base = alt, alt.name
+    if own and build == QWEN4_LOCAL_ONLY and role in ("shard1", "shard2") and not dst.is_file():
+        fail(f"{dst} is missing", "put both published shards in the local GGUF folder")
     if own and mapped is None and role in {"shard2", *(o["role"] for o in qwen4_family.GGUF_PLE_OPTIONS.values())} and not qwen4_gguf_have(a, dst, size):
         # a word table (the build's own shard 2, or the one the person CHOSE: --ple bf16) that is not in their folder: downloaded from its pinned public repo into Strata's family folder, never
         # into theirs (resumable, checked against its pin), as the Mac draft layer is (4090 live check, 12-15: an own-folder install stopped with "...-ngram-BF16.gguf is missing", and the
@@ -14097,7 +14102,8 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
     if role == "mmproj" and dst.name == alt[0] and dst.is_file() and dst.stat().st_size == alt[1]:
         size, sha = alt[1], alt[2]                               # the kquants' own picture reader: the same tensors as the pinned Unsloth file, checked against its own pin
     if size is not None and sha:
-        verify_sha256(dst, size, sha, own=own, also=earlier, also_note=also_note)
+        verify_sha256(dst, size, sha, own=own, also=earlier, also_note=also_note,
+                      strict=build == QWEN4_LOCAL_ONLY and role in ("shard1", "shard2"))
     elif size is not None and dst.stat().st_size != size and not own:
         fail(f"{base} is {dst.stat().st_size:,} bytes, not the {size:,} it should be", "delete it and run this again")
     else:
@@ -19522,7 +19528,7 @@ def main() -> int:
                                                                        *(m for f in LING32_FAMILIES.values() for m in f["models"]),
                                                                        *(m for f in NEMOCHONK_FAMILIES.values() for m in f["models"]),
                                                                        "IQ3_S", "IQ3_XXS", "IQ2_S", "IQ2_XS", "IQ2_XXS",
-                                                                       *(m for f in QWEN4_FAMILIES.values() for m in f["models"]),
+                                                                       *(m for f in QWEN4_FAMILIES.values() for m in f["models"]), QWEN4_LOCAL_ONLY,
                                                                        *(m for f in GLIMMER_FAMILIES.values() for m in sizes_of_family(f)),
                                                                        *(m for f in DSV41_FAMILIES.values() for m in sizes_of_family(f))])))
     ap.add_argument("--context", type=int)
@@ -19733,6 +19739,8 @@ def main() -> int:
                          "sycl = Intel Arc, EXPERIMENTAL: Linux, built from source (docs/INTEL_ARC.md)")
     ap.add_argument("--skip-build", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if a.model == QWEN4_LOCAL_ONLY and (a.family != qwen4_family.FAMILY or not a.gguf_dir):
+        ap.error(f"--model {QWEN4_LOCAL_ONLY} requires --family {qwen4_family.FAMILY} and --gguf-dir")
     if a.delta_dry_run:
         os.environ["STRATA_DELTA_DRY"] = "1"
     if a.output == "jsonl":
