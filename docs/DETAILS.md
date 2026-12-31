@@ -513,6 +513,12 @@ The server listens on `http://127.0.0.1:8080` (`--port` in setup, or edit the ru
 | The MCP servers, their state and tools ([below](#tools-from-mcp-servers)) | `GET /mcp` |
 | API request monitor ([below](#api-request-monitor)) | `GET /api-monitor`, `GET /api/requests` |
 
+Set `STRATA_CALLER_PID=0` in the server's environment to skip looking up local client processes. This avoids
+scanning the system's TCP connections on Linux when local clients keep opening new connections. The Monitor
+and `/metrics` then omit the process ID, name, parent and script. Caller labels and threads still use request
+hints, so clients with generic headers may now appear under a more general name. With caller detail enabled,
+workspace hints can still come from the request. Leave the variable unset to include process information.
+
 `POST /v1/completions` takes one string `prompt` verbatim, including special tokens, and returns the raw
 continuation in `choices[].text`. It does not apply a chat template or strip thinking tags, whitespace or tool-call
 text. Clients must include any no-think prefix themselves. Automatic answer-room budgets and chat recovery are

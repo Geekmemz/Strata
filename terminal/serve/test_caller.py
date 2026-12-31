@@ -426,6 +426,60 @@ class CallerMetricsEndToEndTests(unittest.TestCase):
         self.assertIn("cwd", c_det)
         self.assertNotIn("cmd", c_det)
 
+    def test_caller_pid_opt_out_on_short_connections(self):
+        body = {
+            "model": "strata", "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+        proc = {"pid": 42, "name": "python", "parent": "shell", "script": "client.py"}
+        with mock.patch.dict(os.environ), \
+             mock.patch.object(caller, "_lookup_local_pid", return_value=42) as lookup, \
+             mock.patch.object(caller, "_inspect_pid", return_value=proc) as inspect:
+            os.environ.pop("STRATA_CALLER_PID", None)
+            for value in (None, "invalid", "0"):
+                with self.subTest(value=value):
+                    if value is not None:
+                        os.environ["STRATA_CALLER_PID"] = value
+                    lookup.reset_mock()
+                    inspect.reset_mock()
+                    for _ in range(3):
+                        status, _ = self._req("POST", "/v1/chat/completions", body, headers={
+                            "User-Agent": "codex-cli/1.0", "X-Session-Id": "example-thread",
+                        })
+                        self.assertEqual(status, 200)
+                    status, metrics = self._req("GET", "/metrics")
+                    self.assertEqual(status, 200)
+                    latest = [request["caller"] for request in metrics["requests"][:3]]
+                    self.assertEqual(len(latest), 3)
+                    fields = ("pid", "proc", "parent", "script")
+                    if value == "0":
+                        lookup.assert_not_called()
+                        inspect.assert_not_called()
+                        for attribution in latest:
+                            self.assertTrue(all(field not in attribution for field in fields))
+                    else:
+                        self.assertEqual(lookup.call_count, 3)
+                        self.assertEqual(inspect.call_count, 3)
+                        for attribution in latest:
+                            self.assertEqual(tuple(attribution[field] for field in fields),
+                                             (42, "python", "shell", "client.py"))
+                    self.assertEqual({attribution["client"] for attribution in latest}, {"Codex"})
+                    self.assertEqual({attribution["transport"] for attribution in latest}, {"local"})
+                    self.assertEqual(len({attribution["thread"] for attribution in latest}), 1)
+
+    def test_caller_pid_opt_out_respects_authentication(self):
+        body = {
+            "model": "strata", "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+        with mock.patch.dict(os.environ, {"STRATA_CALLER_PID": "0"}), \
+             mock.patch.object(self.svc, "api_key", "test-key"), \
+             mock.patch.object(caller, "_lookup_local_pid") as lookup:
+            denied, _ = self._req("POST", "/v1/chat/completions", body)
+            accepted, _ = self._req("POST", "/v1/chat/completions", body, headers={"x-api-key": "test-key"})
+            self.assertEqual((denied, accepted), (401, 200))
+            lookup.assert_not_called()
+
     def test_metrics_queue_caps_at_50_and_reports_omitted(self):
         import time
         now = time.time()

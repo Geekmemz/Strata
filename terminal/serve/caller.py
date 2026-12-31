@@ -818,7 +818,7 @@ def identify_caller(
     is_own_page = bool(origin) and bool(host) and origin.split("://", 1)[-1].lower() == host.lower()
 
     proc = None
-    if is_local and not is_own_page and client_port:
+    if is_local and not is_own_page and client_port and os.environ.get("STRATA_CALLER_PID") != "0":
         pid = _lookup_local_pid(ip, client_port, server_port)
         if pid is not None:
             proc = _inspect_pid(pid, detail=detail)
