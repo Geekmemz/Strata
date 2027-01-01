@@ -5,13 +5,13 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
-import { readShellPrefs, writeShellPrefs, validWindowDrawing, WINDOW_DRAWING_MODES } from '../server/shell-prefs.mjs';
+import { shellPrefsFile, readShellPrefs, writeShellPrefs, validWindowDrawing, WINDOW_DRAWING_MODES } from '../server/shell-prefs.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const delay = ms => new Promise(r => setTimeout(r, ms));
@@ -22,6 +22,35 @@ async function freePort() {
   await new Promise(r => s.close(r));
   return p;
 }
+
+test('the App Host uses the exact prefs file selected by the Windows desktop shell', () => {
+  const home = mkdtempSync(join(tmpdir(), 'strata-shell-path-'));
+  try {
+    const components = join(home, 'engine', 'components');
+    const file = join(home, 'desktop', 'shell-prefs.json');
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import { writeShellPrefs } from
+        ${JSON.stringify(new URL('../server/shell-prefs.mjs', import.meta.url).href)};
+      writeShellPrefs({ minimize: false });
+    `], {
+      cwd: home,
+      env: {
+        ...process.env, STRATA_COMPONENTS_DIR: components, STRATA_SHELL_PREFS_FILE: file,
+        STRATA_PACKAGED: '1', STRATA_EXIT_WITH_PARENT: '1',
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(readShellPrefs(file).minimize, false);
+    assert.equal(readShellPrefs(join(home, 'engine', 'shell-prefs.json')).minimize, undefined);
+    const env = { STRATA_COMPONENTS_DIR: components, STRATA_SHELL_PREFS_FILE: file };
+    const componentsPrefs = join(home, 'engine', 'shell-prefs.json');
+    assert.equal(shellPrefsFile({ env }), componentsPrefs);
+    assert.equal(shellPrefsFile({ env: { ...env, STRATA_PACKAGED: '1', STRATA_EXIT_WITH_PARENT: '1', STRATA_SHELL_PREFS_FILE: '' } }), componentsPrefs);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 test('ALL-06: shell-prefs validates, persists, and clears fallback for windowDrawing', () => {
   assert.deepEqual([...WINDOW_DRAWING_MODES], ['auto', 'gpu', 'cpu']);

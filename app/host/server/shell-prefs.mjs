@@ -20,6 +20,10 @@ export const validPort = value => Number.isInteger(value) && value >= 1024 && va
 export const validWindowDrawing = value => typeof value === 'string' && WINDOW_DRAWING_MODES.includes(value);
 
 export function shellPrefsFile({ env = process.env } = {}) {
+  // The Windows shell passes its resolved prefs file to its own packaged host.
+  if (env.STRATA_PACKAGED === '1' && env.STRATA_EXIT_WITH_PARENT === '1' && env.STRATA_SHELL_PREFS_FILE) {
+    return env.STRATA_SHELL_PREFS_FILE;
+  }
   return join(dirname(componentsDirectory({ env })), 'shell-prefs.json');
 }
 

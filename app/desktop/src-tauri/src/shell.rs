@@ -47,7 +47,27 @@ impl Default for Prefs {
 pub const LANGUAGES: [&str; 10] = ["en", "zh", "ja", "de", "fr", "es", "ru", "pt", "ko", "he"];
 
 pub fn prefs_path() -> PathBuf {
-    crate::desktoplog::data_dir().join("shell-prefs.json")
+    #[cfg(windows)]
+    let dir = windows_prefs_dir(
+        std::env::var_os("STRATA_DESKTOP_DATA_DIR"),
+        std::env::var_os("STRATA_COMPONENTS_DIR"),
+    )
+    .unwrap_or_else(crate::desktoplog::platform_data_dir);
+    #[cfg(not(windows))]
+    let dir = crate::desktoplog::data_dir();
+    dir.join("shell-prefs.json")
+}
+
+#[cfg(windows)]
+fn windows_prefs_dir(
+    desktop: Option<std::ffi::OsString>,
+    components: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(dir) = desktop.filter(|dir| !dir.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let components = PathBuf::from(components.filter(|dir| !dir.is_empty())?);
+    Some(components.parent().unwrap_or(&components).to_path_buf())
 }
 
 /// The file's text as choices; anything missing or out of range is the default.
@@ -406,6 +426,22 @@ pub fn apply_autostart(enabled: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_prefs_use_the_desktop_override_then_the_components_parent() {
+        let desktop = || Some(r"D:\Explicit data".into());
+        let components = || Some(r"E:\Custom files\components\".into());
+        let empty = || Some("".into());
+        assert_eq!(windows_prefs_dir(desktop(), None), Some(PathBuf::from(r"D:\Explicit data")));
+        assert_eq!(windows_prefs_dir(desktop(), components()), Some(PathBuf::from(r"D:\Explicit data")));
+        assert_eq!(windows_prefs_dir(None, components()), Some(PathBuf::from(r"E:\Custom files")));
+        assert_eq!(windows_prefs_dir(empty(), components()), Some(PathBuf::from(r"E:\Custom files")));
+        assert_eq!(windows_prefs_dir(None, Some(r"E:\".into())), Some(PathBuf::from(r"E:\")));
+        assert_eq!(windows_prefs_dir(None, Some(r"data\components".into())), Some(PathBuf::from("data")));
+        assert_eq!(windows_prefs_dir(None, None), None);
+        assert_eq!(windows_prefs_dir(empty(), empty()), None);
+    }
 
     #[test]
     fn the_file_gives_choices_and_anything_wrong_is_the_default() {

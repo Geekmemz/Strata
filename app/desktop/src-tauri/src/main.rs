@@ -758,6 +758,19 @@ fn host_command(res: &Path, port: u16, shutdown_token: &str, window_token: &str)
     apply_runtime_policy(&mut cmd, res);
     apply_host_proxy_env(&mut cmd);
     apply_win32_startup_env(&mut cmd);
+    // The host starts in a different working directory. Give it the exact file the shell reads.
+    #[cfg(windows)]
+    {
+        let path = shell::prefs_path();
+        let path = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()
+                .map_err(|e| format!("Cannot resolve the shell preferences path: {e}"))?
+                .join(path)
+        };
+        cmd.env("STRATA_SHELL_PREFS_FILE", path);
+    }
     hide_console(&mut cmd);
     if let Some(notice) = PORT_NOTICE.lock().unwrap().clone() {
         cmd.env("STRATA_PORT_NOTICE", notice);
@@ -2001,6 +2014,11 @@ mod tests {
             .collect();
         assert_eq!(env.get("STRATA_BIND").map(String::as_str), Some("127.0.0.1"));
         assert_eq!(env.get("STRATA_PORT").map(String::as_str), Some("47831"));
+        #[cfg(windows)]
+        {
+            let path = std::env::current_dir().unwrap().join(shell::prefs_path());
+            assert_eq!(env.get("STRATA_SHELL_PREFS_FILE").map(String::as_str), path.to_str());
+        }
         assert_eq!(env.get("STRATA_SHUTDOWN_TOKEN").map(String::as_str), Some("s3cret"));
         assert_eq!(env.get("STRATA_PACKAGED").map(String::as_str), Some("1"));
         assert_eq!(env.get("STRATA_NO_ACQUIRE").map(String::as_str), Some("1"));

@@ -38,7 +38,7 @@ pub fn data_dir() -> PathBuf {
 
 /// Windows: `%LOCALAPPDATA%\Strata`, the folder the host and Control already use for the components and the install.
 #[cfg(windows)]
-fn platform_data_dir() -> PathBuf {
+pub(crate) fn platform_data_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
